@@ -6093,11 +6093,13 @@ async function writeWorkingTreeEntry({
   await assertNoSymlinkInLeadingPath(fs, dir, filepath);
   const path = `${dir}/${filepath}`;
   const symlink = mode === 0o120000;
-  // lstat does not follow the final component, so an existing symlink is
-  // removed rather than written through. Removing it first also lets `mode`
-  // take effect, which only happens when the file is created.
+  // The entry is replaced, not updated in place. lstat does not follow the
+  // final component, so an existing symlink is removed rather than written
+  // through. Removing a regular file matters too: `mode` only takes effect
+  // when the file is created, and an in-place write would reach every other
+  // hard link to the same inode, including one outside the working tree.
   const stats = await fs.lstat(path);
-  if (stats && (symlink || stats.isSymbolicLink())) {
+  if (stats && !stats.isDirectory()) {
     await fs.rm(path);
   }
   if (symlink) {
@@ -9302,6 +9304,7 @@ async function applyTreeChanges({
             method: 'write',
             filepath,
             oid,
+            mode: await stash.mode(),
           }
         }
       }
@@ -9334,21 +9337,24 @@ async function applyTreeChanges({
               currentFilepath.startsWith(removedDir)
             )
           ) {
-            // Don't write through a symlinked leading path (see checkout): a
-            // parent component that is a symlink could redirect the write to a
-            // location outside the working tree.
-            await assertNoSymlinkInLeadingPath(fs, dir, op.filepath);
             const { object } = await _readObject({
               fs,
               cache: {},
               gitdir,
               oid: op.oid,
             });
-            // just like checkout, since mode only applicable to create, not update, delete first
-            if (await fs.exists(currentFilepath)) {
-              await fs.rm(currentFilepath);
-            }
-            await fs.write(currentFilepath, object); // only handles regular files for now
+            // writeWorkingTreeEntry checks the leading path and replaces the
+            // destination instead of updating it. It uses lstat, so a
+            // destination that is itself a symlink is removed rather than
+            // written through; fs.exists follows symlinks, so a symlink to a
+            // missing file would otherwise escape the working tree.
+            await writeWorkingTreeEntry({
+              fs,
+              dir,
+              filepath: op.filepath,
+              mode: op.mode,
+              content: object,
+            });
           }
           break
       }
