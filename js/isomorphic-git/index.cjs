@@ -3357,6 +3357,19 @@ async function listpack(stream, onData) {
     const offset = reader.tell();
     const { type, length, ofs, reference } = await parseHeader(reader);
     const inflator = new pako.Inflate();
+    // pako emits output in fixed blocks and only then concatenates them.
+    // Reject a block that would pass the size stored in the object header
+    // before those blocks are joined.
+    let produced = 0;
+    inflator.onData = chunk => {
+      produced += chunk.length;
+      if (produced > length) {
+        throw new InternalError(
+          `Inflated object size is different from that stated in packfile.`
+        )
+      }
+      inflator.chunks.push(chunk);
+    };
     while (!inflator.result) {
       const chunk = await reader.chunk();
       if (!chunk) break
@@ -3461,11 +3474,17 @@ async function nativeInflate(buffer) {
 
 let supportsDecompressionStream = false;
 
-async function inflate(buffer) {
+async function inflate(buffer, maxSize) {
   if (supportsDecompressionStream === null) {
     supportsDecompressionStream = testDecompressionStream();
   }
   try {
+    if (typeof maxSize === 'number') {
+      // Chunked pako can stop after one output block. The native stream may
+      // hand back the whole result in a single read, which is the allocation
+      // this limit exists to avoid.
+      return inflateBounded(buffer, maxSize)
+    }
     return supportsDecompressionStream
       ? await nativeInflate(buffer)
       : pako.inflate(buffer)
@@ -3476,6 +3495,23 @@ async function inflate(buffer) {
     }
     throw err
   }
+}
+
+function inflateBounded(buffer, maxSize) {
+  const inflator = new pako.Inflate();
+  let produced = 0;
+  inflator.onData = chunk => {
+    produced += chunk.length;
+    if (produced > maxSize) {
+      throw new DecompressionError('inflated data exceeds the expected size')
+    }
+    inflator.chunks.push(chunk);
+  };
+  const ok = inflator.push(buffer, true);
+  if (!ok || inflator.err) {
+    throw new DecompressionError(inflator.msg || 'deflate failed')
+  }
+  return inflator.result
 }
 
 function testDecompressionStream() {
@@ -3920,7 +3956,7 @@ class GitPackIndex {
     }
     // Handle undeltified objects
     const buffer = raw.slice(reader.tell());
-    object = Buffer.from(await inflate(buffer));
+    object = Buffer.from(await inflate(buffer, length));
     // Assert that the object length is as expected.
     if (object.byteLength !== length) {
       throw new InternalError(
