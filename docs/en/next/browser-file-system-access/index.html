@@ -1,0 +1,176 @@
+<!DOCTYPE html><html lang="en"><head><meta charSet="utf-8"/><meta http-equiv="X-UA-Compatible" content="IE=edge"/><title>Using the File System Access API · isomorphic-git</title><meta name="viewport" content="width=device-width"/><meta name="generator" content="Docusaurus"/><meta name="description" content="Some browser apps keep a repository on the user&#x27;s own disk through the"/><meta name="docsearch:version" content="next"/><meta name="docsearch:language" content="en"/><meta property="og:title" content="Using the File System Access API · isomorphic-git"/><meta property="og:type" content="website"/><meta property="og:url" content="https://isomorphic-git.org/"/><meta property="og:description" content="Some browser apps keep a repository on the user&#x27;s own disk through the"/><meta name="twitter:card" content="summary"/><meta name="twitter:image" content="https://isomorphic-git.org/img/favicon/android-chrome-192x192.png"/><link rel="shortcut icon" href="/img/favicon.png"/><link rel="stylesheet" href="https://cdn.jsdelivr.net/docsearch.js/1/docsearch.min.css"/><link rel="stylesheet" href="//cdnjs.cloudflare.com/ajax/libs/highlight.js/9.12.0/styles/default.min.css"/><link rel="alternate" type="application/atom+xml" href="https://isomorphic-git.org/blog/atom.xml" title="isomorphic-git Blog ATOM Feed"/><link rel="alternate" type="application/rss+xml" href="https://isomorphic-git.org/blog/feed.xml" title="isomorphic-git Blog RSS Feed"/><script type="text/javascript" src="/js/announcement.js"></script><script src="/js/scrollSpy.js"></script><link rel="stylesheet" href="/css/main.css"/><script src="/js/codetabs.js"></script></head><body class="sideNavVisible"><div class="fixedHeaderContainer"><div class="headerWrapper wrapper"><header><a href="/en"><img class="logo" src="/img/isomorphic-git-logo.svg" alt="isomorphic-git"/><h2 class="headerTitleWithLogo">isomorphic-git</h2></a><a href="/en/versions"><h3>next</h3></a><div class="navigationWrapper navigationSlider"><nav class="slidingNav"><ul class="nav-site nav-site-internal"><li class=""><a href="/docs/en/next/alphabetic" target="_self">API Docs</a></li><li class="siteNavGroupActive"><a href="/docs/en/next/quickstart" target="_self">Guide</a></li><li class=""><a href="/blog/" target="_self">Blog</a></li><li class=""><a href="https://github.com/isomorphic-git/isomorphic-git" target="_self">GitHub</a></li><li class=""><a href="https://npmjs.com/package/isomorphic-git" target="_self">npm</a></li><li class="navSearchWrapper reactNavSearchWrapper"><input type="text" id="search_input_react" placeholder="Search" title="Search"/></li></ul></nav></div></header></div></div><div class="navPusher"><div class="docMainWrapper wrapper"><div class="docsNavContainer" id="docsNav"><nav class="toc"><div class="toggleNav"><section class="navWrapper wrapper"><div class="navBreadcrumb wrapper"><div class="navToggle" id="navToggler"><div class="hamburger-menu"><div class="line1"></div><div class="line2"></div><div class="line3"></div></div></div><h2><i>›</i><span>More</span></h2></div><div class="navGroups"><div class="navGroup"><h3 class="navGroupCategoryTitle collapsible">Getting Started<span class="arrow"><svg width="24" height="24" viewBox="0 0 24 24"><path fill="#565656" d="M7.41 15.41L12 10.83l4.59 4.58L18 14l-6-6-6 6z"></path><path d="M0 0h24v24H0z" fill="none"></path></svg></span></h3><ul class="hide"><li class="navListItem"><a class="navItem" href="/docs/en/next/quickstart">Quick Start</a></li><li class="navListItem"><a class="navItem" href="/docs/en/next/quickstart-with-bundlers">Quick Start (With bundlers)</a></li><li class="navListItem"><a class="navItem" href="/docs/en/next/dir-vs-gitdir">dir vs gitdir</a></li><li class="navListItem"><a class="navItem" href="/docs/en/next/cli">isogit CLI</a></li><li class="navListItem"><a class="navItem" href="/docs/en/next/cache">cache</a></li></ul></div><div class="navGroup"><h3 class="navGroupCategoryTitle collapsible">More<span class="arrow"><svg width="24" height="24" viewBox="0 0 24 24"><path fill="#565656" d="M7.41 15.41L12 10.83l4.59 4.58L18 14l-6-6-6 6z"></path><path d="M0 0h24v24H0z" fill="none"></path></svg></span></h3><ul class="hide"><li class="navListItem"><a class="navItem" href="/docs/en/next/faq">FAQ</a></li><li class="navListItem"><a class="navItem" href="/docs/en/next/snippets">Useful Snippets</a></li><li class="navListItem"><a class="navItem" href="/docs/en/next/webworker">WebWorker Example</a></li><li class="navListItem navListItemActive"><a class="navItem" href="/docs/en/next/browser-file-system-access">File System Access API</a></li></ul></div></div></section></div><script>
+            var coll = document.getElementsByClassName('collapsible');
+            var checkActiveCategory = true;
+            for (var i = 0; i < coll.length; i++) {
+              var links = coll[i].nextElementSibling.getElementsByTagName('*');
+              if (checkActiveCategory){
+                for (var j = 0; j < links.length; j++) {
+                  if (links[j].classList.contains('navListItemActive')){
+                    coll[i].nextElementSibling.classList.toggle('hide');
+                    coll[i].childNodes[1].classList.toggle('rotate');
+                    checkActiveCategory = false;
+                    break;
+                  }
+                }
+              }
+
+              coll[i].addEventListener('click', function() {
+                var arrow = this.childNodes[1];
+                arrow.classList.toggle('rotate');
+                var content = this.nextElementSibling;
+                content.classList.toggle('hide');
+              });
+            }
+
+            document.addEventListener('DOMContentLoaded', function() {
+              createToggler('#navToggler', '#docsNav', 'docsSliderActive');
+              createToggler('#tocToggler', 'body', 'tocActive');
+
+              var headings = document.querySelector('.toc-headings');
+              headings && headings.addEventListener('click', function(event) {
+                var el = event.target;
+                while(el !== headings){
+                  if (el.tagName === 'A') {
+                    document.body.classList.remove('tocActive');
+                    break;
+                  } else{
+                    el = el.parentNode;
+                  }
+                }
+              }, false);
+
+              function createToggler(togglerSelector, targetSelector, className) {
+                var toggler = document.querySelector(togglerSelector);
+                var target = document.querySelector(targetSelector);
+
+                if (!toggler) {
+                  return;
+                }
+
+                toggler.onclick = function(event) {
+                  event.preventDefault();
+
+                  target.classList.toggle(className);
+                };
+              }
+            });
+        </script></nav></div><div class="container mainContainer"><div class="wrapper"><div class="post"><header class="postHeader"><a class="edit-page-link button" href="https://github.com/isomorphic-git/isomorphic-git/edit/main/docs/guide-browser-file-system-access.md" target="_blank" rel="noreferrer noopener">Edit</a><h1 class="postHeaderTitle">Using the File System Access API</h1></header><article><div><span><p>Some browser apps keep a repository on the user's own disk through the
+<a href="https://developer.mozilla.org/en-US/docs/Web/API/File_System_API">File System Access API</a>,
+for example with <code>showDirectoryPicker()</code> and an <code>fs</code> adapter built on top of it.
+Chrome refuses to create or write some paths inside <code>.git</code>.
+This page lists those paths, the isomorphic-git commands that write them, and how to avoid them.</p>
+<h2><a class="anchor" aria-hidden="true" id="why-writes-fail"></a><a href="#why-writes-fail" aria-hidden="true" class="hash-link"><svg class="hash-link-icon" aria-hidden="true" height="16" version="1.1" viewBox="0 0 16 16" width="16"><path fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path></svg></a>Why writes fail</h2>
+<p>Chrome keeps a blocklist of sensitive paths.
+Since Chrome 156 (stable since 2026-10-20), the feature <code>FileSystemAccessWriteBlocklistCheck</code> is on by default.
+With it, Chrome checks the blocklist each time a page creates a folder or a file
+(<code>getDirectoryHandle(name, { create: true })</code>, <code>getFileHandle(name, { create: true })</code>)
+or opens a file for writing (<code>createWritable()</code>).
+A blocked path rejects with a <code>DOMException</code> named <code>SecurityError</code>.
+Your <code>fs</code> adapter may pass that error on as it is, or wrap it.</p>
+<p>Reads are not blocked. An app can still read every file of a repository, including one that git made.</p>
+<table>
+<thead>
+<tr><th>Blocked path</th><th>Status</th><th>Chromium issues</th></tr>
+</thead>
+<tbody>
+<tr><td><code>.git/hooks</code></td><td>Blocked since Chrome 156</td><td><a href="https://crbug.com/465668234">465668234</a>, <a href="https://crbug.com/553115714">553115714</a></td></tr>
+<tr><td><code>.git/config</code></td><td>On Chromium main and the 156, 157 and 158 branches, not in a released build yet</td><td><a href="https://crbug.com/572269631">572269631</a></td></tr>
+<tr><td><code>.git/modules</code></td><td>On Chromium main and the 156, 157 and 158 branches, not in a released build yet</td><td><a href="https://crbug.com/571913154">571913154</a></td></tr>
+</tbody>
+</table>
+<p>A rule matches its path anywhere in a longer path, ignores case, and also blocks everything inside it.
+For example, <code>/projects/app/.git/hooks</code> and <code>/projects/app/.GIT/Hooks/pre-commit</code> are both blocked.
+The rules only match a folder named <code>.git</code>, so a bare repository or a <code>gitdir</code> with another name is not affected.</p>
+<h2><a class="anchor" aria-hidden="true" id="commands-that-write-a-blocked-path"></a><a href="#commands-that-write-a-blocked-path" aria-hidden="true" class="hash-link"><svg class="hash-link-icon" aria-hidden="true" height="16" version="1.1" viewBox="0 0 16 16" width="16"><path fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path></svg></a>Commands that write a blocked path</h2>
+<table>
+<thead>
+<tr><th>Command</th><th>What it writes</th><th>How to avoid it</th></tr>
+</thead>
+<tbody>
+<tr><td><code>init</code></td><td>creates the <code>.git/hooks</code> folder</td><td><code>noHooks: true</code></td></tr>
+<tr><td><code>init</code></td><td>writes <code>.git/config</code></td><td><code>noConfig: true</code></td></tr>
+<tr><td><code>clone</code></td><td>creates the <code>.git/hooks</code> folder</td><td><code>noHooks: true</code></td></tr>
+<tr><td><code>clone</code></td><td>writes <code>.git/config</code>: the remote, <code>http.corsProxy</code> and the branch tracking</td><td><code>noConfig: true</code></td></tr>
+<tr><td><code>checkout</code></td><td>writes <code>.git/config</code> when it makes a local branch from a remote branch with <code>track: true</code> (the default)</td><td><code>track: false</code></td></tr>
+<tr><td><code>addRemote</code></td><td>writes <code>.git/config</code></td><td>don't call it, pass <code>url</code> instead</td></tr>
+<tr><td><code>setConfig</code></td><td>writes <code>.git/config</code></td><td>don't call it</td></tr>
+<tr><td><code>deleteRemote</code></td><td>writes <code>.git/config</code> when the remote is in it</td><td>nothing, if the repository has no config</td></tr>
+<tr><td><code>deleteBranch</code></td><td>writes <code>.git/config</code> when it has a section for that branch</td><td>nothing, if the repository has no config</td></tr>
+</tbody>
+</table>
+<p>Every other command only reads <code>.git/config</code>. A missing config file reads as an empty one.
+No command writes <code>.git/modules</code>, see <a href="#a-repository-with-submodules">A repository with submodules</a>.</p>
+<h2><a class="anchor" aria-hidden="true" id="what-to-do"></a><a href="#what-to-do" aria-hidden="true" class="hash-link"><svg class="hash-link-icon" aria-hidden="true" height="16" version="1.1" viewBox="0 0 16 16" width="16"><path fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path></svg></a>What to do</h2>
+<pre><code class="hljs css language-js"><span class="hljs-comment">// Make the repository without .git/hooks and .git/config</span>
+<span class="hljs-keyword">await</span> git.init({ fs, dir, <span class="hljs-attr">noHooks</span>: <span class="hljs-literal">true</span>, <span class="hljs-attr">noConfig</span>: <span class="hljs-literal">true</span> })
+<span class="hljs-keyword">await</span> git.clone({ fs, http, dir, url, corsProxy, <span class="hljs-attr">noHooks</span>: <span class="hljs-literal">true</span>, <span class="hljs-attr">noConfig</span>: <span class="hljs-literal">true</span> })
+
+<span class="hljs-comment">// Nothing is saved in a config, so pass url and corsProxy every time</span>
+<span class="hljs-keyword">await</span> git.fetch({ fs, http, dir, url, corsProxy })
+<span class="hljs-keyword">await</span> git.pull({ fs, http, dir, url, corsProxy, author })
+<span class="hljs-keyword">await</span> git.push({ fs, http, dir, url, corsProxy })
+
+<span class="hljs-comment">// Make a local branch from a remote branch without saving the tracking</span>
+<span class="hljs-keyword">await</span> git.checkout({ fs, dir, <span class="hljs-attr">ref</span>: <span class="hljs-string">'feature'</span>, <span class="hljs-attr">track</span>: <span class="hljs-literal">false</span> })
+</code></pre>
+<ul>
+<li>Pass <code>noHooks: true</code> and <code>noConfig: true</code> to <code>init</code> and <code>clone</code>.</li>
+<li>Pass <code>url</code> (and <code>corsProxy</code>) to <code>fetch</code>, <code>pull</code> and <code>push</code>.
+When the remote isn't in the config, <code>fetch</code> and <code>pull</code> still save its branches under <code>refs/remotes/&lt;remote&gt;/</code>, like after a normal clone.</li>
+<li>Without branch tracking, <code>pull</code> and <code>push</code> use the remote branch with the same name as the local one. Pass <code>remoteRef</code> to pick another one.</li>
+<li>Pass <code>track: false</code> to <code>checkout</code>.</li>
+<li><code>user.name</code> and <code>user.email</code> can't be saved, so pass <code>author</code> (and <code>committer</code>) to <code>commit</code>, <code>merge</code>, <code>pull</code> and the other commands that make commits, and <code>tagger</code> to <code>annotatedTag</code>.
+<code>stash</code> (push and create) has no <code>author</code> option and takes the name and email only from the config, so it fails with <code>MissingNameError</code> in a repository without one.</li>
+<li>Don't call <code>addRemote</code> or <code>setConfig</code>.
+If you have to, for example in a repository that git made, catch the <code>SecurityError</code>.</li>
+</ul>
+<h2><a class="anchor" aria-hidden="true" id="a-repository-without-a-config"></a><a href="#a-repository-without-a-config" aria-hidden="true" class="hash-link"><svg class="hash-link-icon" aria-hidden="true" height="16" version="1.1" viewBox="0 0 16 16" width="16"><path fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path></svg></a>A repository without a config</h2>
+<ul>
+<li>git treats <code>.git/config</code> as optional.
+A <code>.git</code> folder with <code>HEAD</code>, <code>objects</code> and <code>refs</code> is a valid repository, and the git command line works in it.</li>
+<li>git uses its own defaults for the settings <code>init</code> normally writes, such as <code>core.filemode</code>, <code>core.symlinks</code> and <code>core.ignorecase</code>.</li>
+<li>The git command line only sees what the app wrote.
+It finds no remotes and no branch tracking, so in a terminal <code>git fetch</code> needs a url, or <code>git remote add origin &lt;url&gt;</code> first.
+The remote branches under <code>refs/remotes/origin/</code> are there, so <code>git log origin/main</code> works.</li>
+<li>If the repository already has a <code>.git/config</code> (for example one that git made), isomorphic-git reads it as usual.
+Writing to it fails once Chrome blocks <code>.git/config</code>.</li>
+</ul>
+<h2><a class="anchor" aria-hidden="true" id="a-repository-without-hooks"></a><a href="#a-repository-without-hooks" aria-hidden="true" class="hash-link"><svg class="hash-link-icon" aria-hidden="true" height="16" version="1.1" viewBox="0 0 16 16" width="16"><path fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path></svg></a>A repository without hooks</h2>
+<p>isomorphic-git never runs hook scripts (it has callbacks such as <code>onPrePush</code> and <code>onPostCheckout</code> instead),
+so a repository without a <code>hooks</code> folder works the same.
+The git command line works in it too.</p>
+<h2><a class="anchor" aria-hidden="true" id="a-repository-with-submodules"></a><a href="#a-repository-with-submodules" aria-hidden="true" class="hash-link"><svg class="hash-link-icon" aria-hidden="true" height="16" version="1.1" viewBox="0 0 16 16" width="16"><path fill-rule="evenodd" d="M4 9h1v1H4c-1.5 0-3-1.69-3-3.5S2.55 3 4 3h4c1.45 0 3 1.69 3 3.5 0 1.41-.91 2.72-2 3.25V8.59c.58-.45 1-1.27 1-2.09C10 5.22 8.98 4 8 4H4c-.98 0-2 1.22-2 2.5S3 9 4 9zm9-3h-1v1h1c1 0 2 1.22 2 2.5S13.98 12 13 12H9c-.98 0-2-1.22-2-2.5 0-.83.42-1.64 1-2.09V6.25c-1.09.53-2 1.84-2 3.25C6 11.31 7.55 13 9 13h4c1.45 0 3-1.69 3-3.5S14.5 6 13 6z"></path></svg></a>A repository with submodules</h2>
+<p>git keeps the git folder of each submodule in <code>.git/modules/&lt;name&gt;</code> of the parent repository.
+isomorphic-git can't add, clone or update submodules, so it never creates or writes <code>.git/modules</code> by itself.</p>
+<p>isomorphic-git can still run commands inside a submodule that git made.
+There the git folder is <code>&lt;parent&gt;/.git/modules/&lt;name&gt;</code>, so once Chrome blocks <code>.git/modules</code>,
+every command that writes (<code>commit</code>, <code>checkout</code>, <code>fetch</code> and so on) fails inside a submodule.
+Reading a submodule keeps working.</p>
+</span></div></article></div><div class="docs-prevnext"><a class="docs-prev button" href="/docs/en/next/webworker"><span class="arrow-prev">← </span><span class="function-name-prevnext">WebWorker Example</span></a></div></div></div></div><footer class="nav-footer" id="footer"><section class="sitemap"><a href="/" class="nav-home"><img src="/img/isomorphic-git-logo.svg" alt="isomorphic-git" width="66" height="58"/></a><div class="footerSection"><h5>Docs</h5><a href="/docs/en/quickstart">Getting Started</a><a href="/docs/en/alphabetic">API Reference</a></div><div><h5>Community</h5><a href="/en/users">User Showcase</a><a href="https://gitter.im/isomorphic-git/Lobby">Project Chat</a><div><a href="https://github.com/isomorphic-git/isomorphic-git">GitHub <span id="gitHubStars"></span></a><script>
+void async function() {
+  const response = await fetch('https://api.github.com/repos/isomorphic-git/isomorphic-git', {
+    headers: { accept: 'application/vnd.github.v3+json' }
+  })
+  const data = await response.json()
+  document.querySelector('#gitHubStars').textContent = '(' + data.stargazers_count + '⭐)'
+}()
+</script></div></div><div><h5>More</h5><a href="/docs/en/in-the-news">In The News</a><a href="/blog">Blog</a></div></section><script type="text/javascript">let el = document.querySelector('.navListItemActive'); if (el) el.scrollIntoView({ block: 'nearest' })</script><script type="text/javascript" src="/js/gitter.js"></script><script type="text/javascript" src="/js/sidecar.v1.js"></script><script type="text/javascript" src="/js/codemirrorify.js"></script><script type="text/javascript" src="https://unpkg.com/@isomorphic-git/lightning-fs"></script><script type="text/javascript" src="/js/isomorphic-git/index.umd.min.js"></script><script type="module" src="/js/tutorial.js"></script><script type="module" src="/js/try-it-out-giturl.js"></script><script type="text/javascript" src="https://unpkg.com/@webcomponents/shadydom"></script><script type="text/javascript" src="/js/object-inspector.min.js"></script><script data-domain="isomorphic-git.org" src="https://plausible.io/js/plausible.js"></script></footer></div><script type="text/javascript" src="https://cdn.jsdelivr.net/docsearch.js/1/docsearch.min.js"></script><script>
+                document.addEventListener('keyup', function(e) {
+                  if (e.target !== document.body) {
+                    return;
+                  }
+                  // keyCode for '/' (slash)
+                  if (e.keyCode === 191) {
+                    const search = document.getElementById('search_input_react');
+                    search && search.focus();
+                  }
+                });
+              </script><script>
+              var search = docsearch({
+                
+                apiKey: 'ac63b0df4513e31143eef156f520056c',
+                indexName: 'isomorphic_git',
+                inputSelector: '#search_input_react',
+                algoliaOptions: {"typoTolerance":"min","facetFilters":["language:en","version:next"]}
+              });
+            </script></body></html>

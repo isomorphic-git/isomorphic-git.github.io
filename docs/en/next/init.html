@@ -65,6 +65,8 @@
 <tr><td><strong>gitdir</strong></td><td>string = join(dir,'.git')</td><td>The <a href="/docs/en/next/dir-vs-gitdir">git directory</a> path</td></tr>
 <tr><td>bare</td><td>boolean = false</td><td>Initialize a bare repository</td></tr>
 <tr><td>defaultBranch</td><td>string = 'master'</td><td>The name of the default branch (might be changed to a required argument in 2.0.0)</td></tr>
+<tr><td>noHooks</td><td>boolean = false</td><td>By default init creates an empty <code>hooks</code> folder. <code>noHooks</code> disables that behavior. Chrome refuses to create <code>.git/hooks</code> through the File System Access API, see <a href="/docs/en/next/browser-file-system-access">Using the File System Access API</a>.</td></tr>
+<tr><td>noConfig</td><td>boolean = false</td><td>By default init writes a <code>config</code> file. <code>noConfig</code> disables that behavior, and git then uses its default settings. Chromium is adding <code>.git/config</code> to the paths the File System Access API refuses to write. Once that ships, writing the config fails, see <a href="/docs/en/next/browser-file-system-access">Using the File System Access API</a>.</td></tr>
 <tr><td>return</td><td>Promise&lt;void&gt;</td><td>Resolves successfully when filesystem operations are complete</td></tr>
 </tbody>
 </table>

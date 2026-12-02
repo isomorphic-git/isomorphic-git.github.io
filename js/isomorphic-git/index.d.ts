@@ -1133,11 +1133,13 @@ export function cherryPick({ fs: _fs, dir, gitdir, oid, cache, committer, dryRun
  * @param {string} args.dir - The [working tree](dir-vs-gitdir.md) directory path
  * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
  * @param {string} args.url - The URL of the remote repository
- * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Value is stored in the git config file for that repo.
+ * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Value is stored in the git config file for that repo, unless `noConfig` is true.
  * @param {string} [args.ref] - Which branch to checkout. By default this is the designated "main branch" of the repository.
  * @param {boolean} [args.singleBranch = false] - Instead of the default behavior of fetching all the branches, only fetch a single branch.
  * @param {boolean} [args.noCheckout = false] - If true, clone will only fetch the repo, not check out a branch. Skipping checkout can save a lot of time normally spent writing files to disk.
  * @param {boolean} [args.noTags = false] - By default clone will fetch all tags. `noTags` disables that behavior.
+ * @param {boolean} [args.noHooks = false] - By default clone creates an empty `hooks` folder. `noHooks` disables that behavior. Chrome refuses to create `.git/hooks` through the File System Access API, see [Using the File System Access API](guide-browser-file-system-access.md).
+ * @param {boolean} [args.noConfig = false] - By default clone writes a `config` file with the remote, `corsProxy` and the branch tracking. `noConfig` disables that behavior, so later `fetch`, `pull` and `push` calls need the `url`. Chromium is adding `.git/config` to the paths the File System Access API refuses to write. Once that ships, writing the config fails, see [Using the File System Access API](guide-browser-file-system-access.md).
  * @param {string} [args.remote = 'origin'] - What to name the remote that is created.
  * @param {number} [args.depth] - Integer. Determines how much of the git repository's history to retrieve
  * @param {Date} [args.since] - Only fetch commits created after the given date. Mutually exclusive with `depth`.
@@ -1163,7 +1165,7 @@ export function cherryPick({ fs: _fs, dir, gitdir, oid, cache, committer, dryRun
  * console.log('done')
  *
  */
-export function clone({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, onPostCheckout, dir, gitdir, url, corsProxy, ref, remote, depth, since, exclude, relative, singleBranch, noCheckout, noTags, headers, cache, nonBlocking, batchSize, }: {
+export function clone({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, onPostCheckout, dir, gitdir, url, corsProxy, ref, remote, depth, since, exclude, relative, singleBranch, noCheckout, noTags, noHooks, noConfig, headers, cache, nonBlocking, batchSize, }: {
     fs: FsClient;
     http: HttpClient;
     onProgress?: ProgressCallback | undefined;
@@ -1180,6 +1182,8 @@ export function clone({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, 
     singleBranch?: boolean | undefined;
     noCheckout?: boolean | undefined;
     noTags?: boolean | undefined;
+    noHooks?: boolean | undefined;
+    noConfig?: boolean | undefined;
     remote?: string | undefined;
     depth?: number | undefined;
     since?: Date | undefined;
@@ -1443,7 +1447,7 @@ export function expandRef({ fs, dir, gitdir, ref }: {
  * @param {string} args.dir] - The [working tree](dir-vs-gitdir.md) directory path
  * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
  * @param {string} [args.ref] - Which branch to merge into. By default this is the currently checked out branch.
- * @param {string} [args.url] - (Added in 1.1.0) The URL of the remote repository. The default is the value set in the git config for that remote.
+ * @param {string} [args.url] - (Added in 1.1.0) The URL of the remote repository. The default is the value set in the git config for that remote. If the remote isn't in the git config, its branches are saved under `refs/remotes/<remote>/`.
  * @param {string} [args.remote] - (Added in 1.1.0) If URL is not specified, determines which remote to use.
  * @param {string} [args.remoteRef] - (Added in 1.1.0) The name of the branch on the remote to fetch. By default this is the configured remote tracking branch.
  * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Overrides value in repo config.
@@ -1508,7 +1512,7 @@ export function fastForward({ fs, http, onProgress, onMessage, onAuth, onAuthSuc
  * @param {AuthSuccessCallback} [args.onAuthSuccess] - optional auth approved callback
  * @param {string} [args.dir] - The [working tree](dir-vs-gitdir.md) directory path
  * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
- * @param {string} [args.url] - The URL of the remote repository. The default is the value set in the git config for that remote.
+ * @param {string} [args.url] - The URL of the remote repository. The default is the value set in the git config for that remote. If the remote isn't in the git config, its branches are saved under `refs/remotes/<remote>/`.
  * @param {string} [args.remote] - If URL is not specified, determines which remote to use.
  * @param {boolean} [args.singleBranch = false] - Instead of the default behavior of fetching all the branches, only fetch a single branch.
  * @param {string} [args.ref] - Which branch to fetch if `singleBranch` is true. By default this is the current branch or the remote's default branch.
@@ -1843,6 +1847,8 @@ export function indexPack({ fs, onProgress, dir, gitdir, filepath, cache, }: {
  * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
  * @param {boolean} [args.bare = false] - Initialize a bare repository
  * @param {string} [args.defaultBranch = 'master'] - The name of the default branch (might be changed to a required argument in 2.0.0)
+ * @param {boolean} [args.noHooks = false] - By default init creates an empty `hooks` folder. `noHooks` disables that behavior. Chrome refuses to create `.git/hooks` through the File System Access API, see [Using the File System Access API](guide-browser-file-system-access.md).
+ * @param {boolean} [args.noConfig = false] - By default init writes a `config` file. `noConfig` disables that behavior, and git then uses its default settings. Chromium is adding `.git/config` to the paths the File System Access API refuses to write. Once that ships, writing the config fails, see [Using the File System Access API](guide-browser-file-system-access.md).
  * @returns {Promise<void>}  Resolves successfully when filesystem operations are complete
  *
  * @example
@@ -1850,12 +1856,14 @@ export function indexPack({ fs, onProgress, dir, gitdir, filepath, cache, }: {
  * console.log('done')
  *
  */
-export function init({ fs, bare, dir, gitdir, defaultBranch, }: {
+export function init({ fs, bare, dir, gitdir, defaultBranch, noHooks, noConfig, }: {
     fs: FsClient;
     dir?: string | undefined;
     gitdir?: string | undefined;
     bare?: boolean | undefined;
     defaultBranch?: string | undefined;
+    noHooks?: boolean | undefined;
+    noConfig?: boolean | undefined;
 }): Promise<void>;
 /**
  * Check whether a git commit is descended from another
@@ -2408,7 +2416,7 @@ export function packObjects({ fs, dir, gitdir, oids, write, cache, }: {
  * @param {string} args.dir] - The [working tree](dir-vs-gitdir.md) directory path
  * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
  * @param {string} [args.ref] - Which branch to merge into. By default this is the currently checked out branch.
- * @param {string} [args.url] - (Added in 1.1.0) The URL of the remote repository. The default is the value set in the git config for that remote.
+ * @param {string} [args.url] - (Added in 1.1.0) The URL of the remote repository. The default is the value set in the git config for that remote. If the remote isn't in the git config, its branches are saved under `refs/remotes/<remote>/`.
  * @param {string} [args.remote] - (Added in 1.1.0) If URL is not specified, determines which remote to use.
  * @param {string} [args.remoteRef] - (Added in 1.1.0) The name of the branch on the remote to fetch. By default this is the configured remote tracking branch.
  * @param {boolean} [args.prune = false] - Delete local remote-tracking branches that are not present on the remote
