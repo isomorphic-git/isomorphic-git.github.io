@@ -6912,6 +6912,9 @@ async function applyTreeChanges({
       const currentFilepath = join(dir, op.filepath);
       switch (op.method) {
         case 'rmdir':
+          // A symlinked leading directory would point the removal outside the
+          // working tree, the same way it would for mkdir and write below.
+          await assertNoSymlinkInLeadingPath(fs, dir, op.filepath);
           await fs.rmdir(currentFilepath);
           break
         case 'mkdir':
@@ -6923,6 +6926,7 @@ async function applyTreeChanges({
           await fs.mkdir(currentFilepath);
           break
         case 'rm':
+          await assertNoSymlinkInLeadingPath(fs, dir, op.filepath);
           await fs.rm(currentFilepath);
           break
         case 'write':
