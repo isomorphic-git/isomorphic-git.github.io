@@ -1911,7 +1911,7 @@ const num = val => {
   return n
 };
 
-// This is straight from git_parse_maybe_bool_text in config.c of canonical git
+// This is straight from git_parse_maybe_bool in config.c of canonical git
 const bool = val => {
   if (typeof val === 'boolean') {
     return val
@@ -1920,6 +1920,8 @@ const bool = val => {
   val = val.trim().toLowerCase();
   if (val === 'true' || val === 'yes' || val === 'on') return true
   if (val === 'false' || val === 'no' || val === 'off') return false
+  // An integer is true unless it is 0
+  if (/^[-+]?\d+$/.test(val)) return parseInt(val) !== 0
   throw Error(
     `Expected 'true', 'false', 'yes', 'no', 'on', or 'off', but got ${val}`
   )
@@ -5217,6 +5219,113 @@ function TREE({ ref = 'HEAD' } = {}) {
 
 // @ts-check
 
+/**
+ * Count the CRLF line endings of content that git guesses is text.
+ *
+ * The guess follows `gather_stats` and `convert_is_binary` in git's
+ * convert.c: the content is binary if it has a NUL byte, a CR that is not
+ * followed by LF, or more than one non-printable byte for every 128 printable
+ * ones.
+ *
+ * @param {Uint8Array} buffer
+ * @returns {number} 0 for binary content
+ */
+function countTextCrlf(buffer) {
+  let crlf = 0;
+  let printable = 0;
+  let nonprintable = 0;
+  for (let i = 0; i < buffer.length; i++) {
+    const c = buffer[i];
+    if (c === 13) {
+      // CR not followed by LF
+      if (buffer[i + 1] !== 10) return 0
+      crlf++;
+      i++;
+    } else if (c === 10) {
+      // LF
+    } else if (c === 0) {
+      return 0
+    } else if (c === 127) {
+      nonprintable++;
+    } else if (c < 32) {
+      // BS, HT, ESC and FF count as printable
+      if (c === 8 || c === 9 || c === 27 || c === 12) printable++;
+      else nonprintable++;
+    } else {
+      printable++;
+    }
+  }
+  // A trailing EOF (Ctrl-Z) is not counted as non-printable
+  if (buffer.length > 0 && buffer[buffer.length - 1] === 26) nonprintable--;
+  return Math.floor(printable / 128) < nonprintable ? 0 : crlf
+}
+
+/**
+ * Tell whether a blob is text with CRLF line endings, the test canonical git
+ * runs on the blob in the index in `has_crlf_in_index`.
+ *
+ * @param {Uint8Array} buffer
+ * @returns {boolean}
+ */
+function hasCrlf(buffer) {
+  return buffer.indexOf(13) !== -1 && countTextCrlf(buffer) > 0
+}
+
+/**
+ * Convert CRLF line endings to LF the way canonical git does when adding a
+ * file with `core.autocrlf=true`.
+ *
+ * Git works on raw bytes, so a leading BOM and non-UTF-8 text are kept as is.
+ * Content that git guesses is binary is returned unchanged.
+ *
+ * @param {Uint8Array} buffer
+ * @returns {Uint8Array}
+ */
+function convertCrlfToLf(buffer) {
+  if (buffer.indexOf(13) === -1) return buffer
+  const crlf = countTextCrlf(buffer);
+  if (crlf === 0) return buffer
+
+  const result = new Uint8Array(buffer.length - crlf);
+  let j = 0;
+  for (let i = 0; i < buffer.length; i++) {
+    if (buffer[i] !== 13) result[j++] = buffer[i];
+  }
+  return result
+}
+
+/**
+ * Tell whether the blob the index holds for a path is text with CRLF line
+ * endings, like `has_crlf_in_index` in git's convert.c.
+ *
+ * With `core.autocrlf` canonical git leaves such a file alone: converting it
+ * would make a file that was committed with CRLF show as modified forever.
+ *
+ * @param {object} args
+ * @param {import('../models/FileSystem.js').FileSystem} args.fs
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @param {object} [args.entry] - the index entry of the path, if it has one
+ * @returns {Promise<boolean>}
+ */
+async function hasCrlfInIndex({ fs, cache, gitdir, entry }) {
+  // For an unmerged path git looks at "our" side
+  if (entry && entry.flags.stage !== 0) entry = entry.stages[2];
+  if (!entry) return false
+  try {
+    const { type, object } = await _readObject({
+      fs,
+      cache,
+      gitdir,
+      oid: entry.oid,
+    });
+    return type === 'blob' && hasCrlf(object)
+  } catch (err) {
+    // git treats a blob it cannot read as having no CRLF
+    return false
+  }
+}
+
 class GitWalkerFs {
   constructor({ fs, dir, gitdir, cache, refresh = true }) {
     this.fs = fs;
@@ -5323,7 +5432,10 @@ class GitWalkerFs {
         } else {
           const config = await this._getGitConfig(fs, gitdir);
           const autocrlf = await config.get('core.autocrlf');
-          content = await fs.read(`${dir}/${entry._fullpath}`, { autocrlf });
+          content = await fs.read(`${dir}/${entry._fullpath}`, {
+            autocrlf,
+            hasCrlfInIndex: () => this._hasCrlfInIndex(entry),
+          });
         }
         // workaround for a BrowserFS edge case
         entry._actualSize = content.length;
@@ -5354,6 +5466,8 @@ class GitWalkerFs {
               ? !(process.platform === 'win32')
               : true;
           if (!stage || compareStats(stats, stage, filemode, trustino)) {
+            // `content` cannot take the index lock while it is held here
+            entry._stage = stage || null;
             const content = await entry.content();
             if (content === undefined) {
               oid = undefined;
@@ -5419,6 +5533,17 @@ class GitWalkerFs {
         index.insert({ filepath, stats, oid });
       }
     });
+  }
+
+  async _hasCrlfInIndex(entry) {
+    const { fs, gitdir, cache } = this;
+    let stage = entry._stage;
+    if (stage === undefined) {
+      stage = await GitIndexManager.acquire({ fs, gitdir, cache }, index =>
+        index.entriesMap.get(entry._fullpath)
+      );
+    }
+    return hasCrlfInIndex({ fs, cache, gitdir, entry: stage })
   }
 
   async _getGitConfig(fs, gitdir) {
@@ -5625,6 +5750,26 @@ async function _walk({
     if (walker.flush) await walker.flush();
   }
   return result
+}
+
+/**
+ * Tell whether a `core.autocrlf` value makes git convert CRLF to LF when a
+ * file goes into the repository. That is `input` and every spelling of a true
+ * boolean: `true`, `yes`, `on` and `1`, in any case.
+ *
+ * @param {string|boolean} [value] - the raw `core.autocrlf` config value
+ * @returns {boolean}
+ */
+function isAutocrlf(value) {
+  if (value === undefined || value === null) return false
+  if (typeof value === 'string' && value.trim().toLowerCase() === 'input') {
+    return true
+  }
+  try {
+    return bool(value)
+  } catch (err) {
+    return false
+  }
 }
 
 /**
@@ -5853,18 +5998,20 @@ class FileSystem {
     }
     // LightningFS resolves a directory read to undefined instead of EISDIR.
     if (buffer == null) return null
-    if (options.autocrlf === 'true') {
-      try {
-        buffer = new TextDecoder('utf8', { fatal: true }).decode(buffer);
-        buffer = buffer.replace(/\r\n/g, '\n');
-        buffer = new TextEncoder().encode(buffer);
-      } catch (error) {
-        // non utf8 file
-      }
-    }
     // Convert plain ArrayBuffers to Buffers
     if (typeof buffer !== 'string') {
       buffer = Buffer.from(buffer);
+      if (isAutocrlf(options.autocrlf)) {
+        const converted = convertCrlfToLf(buffer);
+        // Like canonical git, keep the CRLF of a file whose blob in the index
+        // already has CRLF, so that it does not show as modified forever.
+        if (
+          converted !== buffer &&
+          !(options.hasCrlfInIndex && (await options.hasCrlfInIndex()))
+        ) {
+          buffer = Buffer.from(converted);
+        }
+      }
     }
     return buffer
   }
@@ -6510,6 +6657,7 @@ async function add({
           fs,
           filepath,
           index,
+          cache,
           force,
           parallel,
           autocrlf,
@@ -6540,6 +6688,7 @@ async function addToIndex({
   fs,
   filepath,
   index,
+  cache,
   force,
   parallel,
   autocrlf,
@@ -6572,6 +6721,7 @@ async function addToIndex({
             fs,
             filepath: [join(currentFilepath, child)],
             index,
+            cache,
             force,
             parallel,
             autocrlf,
@@ -6586,6 +6736,7 @@ async function addToIndex({
             fs,
             filepath: [join(currentFilepath, child)],
             index,
+            cache,
             force,
             parallel,
             autocrlf,
@@ -6595,7 +6746,16 @@ async function addToIndex({
     } else {
       const object = stats.isSymbolicLink()
         ? await fs.readlink(join(dir, currentFilepath)).then(posixifyPathBuffer)
-        : await fs.read(join(dir, currentFilepath), { autocrlf });
+        : await fs.read(join(dir, currentFilepath), {
+            autocrlf,
+            hasCrlfInIndex: () =>
+              hasCrlfInIndex({
+                fs,
+                cache,
+                gitdir,
+                entry: index.entriesMap.get(currentFilepath),
+              }),
+          });
       if (object === null) throw new NotFoundError(currentFilepath)
       const oid = await _writeObject({ fs, gitdir, type: 'blob', object });
       index.insert({ filepath: currentFilepath, stats, oid });
@@ -17618,7 +17778,16 @@ async function status({
         // CRLF checkout of an LF blob reads as modified.
         const config = await GitConfigManager.get({ fs, gitdir: updatedGitdir });
         const autocrlf = await config.get('core.autocrlf');
-        const object = await fs.read(join(dir, filepath), { autocrlf });
+        const object = await fs.read(join(dir, filepath), {
+          autocrlf,
+          hasCrlfInIndex: () =>
+            hasCrlfInIndex({
+              fs,
+              cache,
+              gitdir: updatedGitdir,
+              entry: indexEntry,
+            }),
+        });
         const workdirOid = await hashObject$1({
           gitdir: updatedGitdir,
           type: 'blob',

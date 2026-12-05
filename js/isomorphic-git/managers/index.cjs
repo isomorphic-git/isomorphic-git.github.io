@@ -361,7 +361,7 @@ const num = val => {
   return n
 };
 
-// This is straight from git_parse_maybe_bool_text in config.c of canonical git
+// This is straight from git_parse_maybe_bool in config.c of canonical git
 const bool = val => {
   if (typeof val === 'boolean') {
     return val
@@ -370,6 +370,8 @@ const bool = val => {
   val = val.trim().toLowerCase();
   if (val === 'true' || val === 'yes' || val === 'on') return true
   if (val === 'false' || val === 'no' || val === 'off') return false
+  // An integer is true unless it is 0
+  if (/^[-+]?\d+$/.test(val)) return parseInt(val) !== 0
   throw Error(
     `Expected 'true', 'false', 'yes', 'no', 'on', or 'off', but got ${val}`
   )
@@ -6162,6 +6164,113 @@ function TREE({ ref = 'HEAD' } = {}) {
   return o
 }
 
+/**
+ * Count the CRLF line endings of content that git guesses is text.
+ *
+ * The guess follows `gather_stats` and `convert_is_binary` in git's
+ * convert.c: the content is binary if it has a NUL byte, a CR that is not
+ * followed by LF, or more than one non-printable byte for every 128 printable
+ * ones.
+ *
+ * @param {Uint8Array} buffer
+ * @returns {number} 0 for binary content
+ */
+function countTextCrlf(buffer) {
+  let crlf = 0;
+  let printable = 0;
+  let nonprintable = 0;
+  for (let i = 0; i < buffer.length; i++) {
+    const c = buffer[i];
+    if (c === 13) {
+      // CR not followed by LF
+      if (buffer[i + 1] !== 10) return 0
+      crlf++;
+      i++;
+    } else if (c === 10) {
+      // LF
+    } else if (c === 0) {
+      return 0
+    } else if (c === 127) {
+      nonprintable++;
+    } else if (c < 32) {
+      // BS, HT, ESC and FF count as printable
+      if (c === 8 || c === 9 || c === 27 || c === 12) printable++;
+      else nonprintable++;
+    } else {
+      printable++;
+    }
+  }
+  // A trailing EOF (Ctrl-Z) is not counted as non-printable
+  if (buffer.length > 0 && buffer[buffer.length - 1] === 26) nonprintable--;
+  return Math.floor(printable / 128) < nonprintable ? 0 : crlf
+}
+
+/**
+ * Tell whether a blob is text with CRLF line endings, the test canonical git
+ * runs on the blob in the index in `has_crlf_in_index`.
+ *
+ * @param {Uint8Array} buffer
+ * @returns {boolean}
+ */
+function hasCrlf(buffer) {
+  return buffer.indexOf(13) !== -1 && countTextCrlf(buffer) > 0
+}
+
+/**
+ * Convert CRLF line endings to LF the way canonical git does when adding a
+ * file with `core.autocrlf=true`.
+ *
+ * Git works on raw bytes, so a leading BOM and non-UTF-8 text are kept as is.
+ * Content that git guesses is binary is returned unchanged.
+ *
+ * @param {Uint8Array} buffer
+ * @returns {Uint8Array}
+ */
+function convertCrlfToLf(buffer) {
+  if (buffer.indexOf(13) === -1) return buffer
+  const crlf = countTextCrlf(buffer);
+  if (crlf === 0) return buffer
+
+  const result = new Uint8Array(buffer.length - crlf);
+  let j = 0;
+  for (let i = 0; i < buffer.length; i++) {
+    if (buffer[i] !== 13) result[j++] = buffer[i];
+  }
+  return result
+}
+
+/**
+ * Tell whether the blob the index holds for a path is text with CRLF line
+ * endings, like `has_crlf_in_index` in git's convert.c.
+ *
+ * With `core.autocrlf` canonical git leaves such a file alone: converting it
+ * would make a file that was committed with CRLF show as modified forever.
+ *
+ * @param {object} args
+ * @param {import('../models/FileSystem.js').FileSystem} args.fs
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @param {object} [args.entry] - the index entry of the path, if it has one
+ * @returns {Promise<boolean>}
+ */
+async function hasCrlfInIndex({ fs, cache, gitdir, entry }) {
+  // For an unmerged path git looks at "our" side
+  if (entry && entry.flags.stage !== 0) entry = entry.stages[2];
+  if (!entry) return false
+  try {
+    const { type, object } = await _readObject({
+      fs,
+      cache,
+      gitdir,
+      oid: entry.oid,
+    });
+    return type === 'blob' && hasCrlf(object)
+  } catch (err) {
+    // git treats a blob it cannot read as having no CRLF
+    return false
+  }
+}
+
 class GitWalkerFs {
   constructor({ fs, dir, gitdir, cache, refresh = true }) {
     this.fs = fs;
@@ -6268,7 +6377,10 @@ class GitWalkerFs {
         } else {
           const config = await this._getGitConfig(fs, gitdir);
           const autocrlf = await config.get('core.autocrlf');
-          content = await fs.read(`${dir}/${entry._fullpath}`, { autocrlf });
+          content = await fs.read(`${dir}/${entry._fullpath}`, {
+            autocrlf,
+            hasCrlfInIndex: () => this._hasCrlfInIndex(entry),
+          });
         }
         // workaround for a BrowserFS edge case
         entry._actualSize = content.length;
@@ -6299,6 +6411,8 @@ class GitWalkerFs {
               ? !(process.platform === 'win32')
               : true;
           if (!stage || compareStats(stats, stage, filemode, trustino)) {
+            // `content` cannot take the index lock while it is held here
+            entry._stage = stage || null;
             const content = await entry.content();
             if (content === undefined) {
               oid = undefined;
@@ -6364,6 +6478,17 @@ class GitWalkerFs {
         index.insert({ filepath, stats, oid });
       }
     });
+  }
+
+  async _hasCrlfInIndex(entry) {
+    const { fs, gitdir, cache } = this;
+    let stage = entry._stage;
+    if (stage === undefined) {
+      stage = await GitIndexManager.acquire({ fs, gitdir, cache }, index =>
+        index.entriesMap.get(entry._fullpath)
+      );
+    }
+    return hasCrlfInIndex({ fs, cache, gitdir, entry: stage })
   }
 
   async _getGitConfig(fs, gitdir) {
