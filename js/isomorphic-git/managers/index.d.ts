@@ -172,7 +172,8 @@ export type ReadCommitResult = {
      */
     commit: CommitObject;
     /**
-     * - PGP signing payload
+     * - Verification payload without signature headers, preserving
+     * stored content
      */
     payload: string;
 };

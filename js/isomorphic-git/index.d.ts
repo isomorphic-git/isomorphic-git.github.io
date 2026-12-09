@@ -423,7 +423,8 @@ export type ReadCommitResult = {
      */
     commit: CommitObject;
     /**
-     * - PGP signing payload
+     * - Verification payload without signature headers, preserving
+     * stored content
      */
     payload: string;
 };
@@ -4619,7 +4620,8 @@ declare namespace NoCommitError {
  * @typedef {Object} ReadCommitResult
  * @property {string} oid - SHA-1 object id of this commit
  * @property {CommitObject} commit - the parsed commit object
- * @property {string} payload - PGP signing payload
+ * @property {string} payload - Verification payload without signature headers, preserving
+ * stored content
  */
 /**
  * @typedef {Object} ServerRef - This object has the following schema:

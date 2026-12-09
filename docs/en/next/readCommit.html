@@ -71,7 +71,8 @@
 <pre><code class="hljs css language-ts"><span class="hljs-keyword">type</span> ReadCommitResult = {
   oid: <span class="hljs-built_in">string</span>; <span class="hljs-comment">// SHA-1 object id of this commit</span>
   commit: CommitObject; <span class="hljs-comment">// the parsed commit object</span>
-  payload: <span class="hljs-built_in">string</span>; <span class="hljs-comment">// PGP signing payload</span>
+  payload: <span class="hljs-built_in">string</span>; <span class="hljs-comment">// Verification payload without signature headers, preserving</span>
+stored content
 }
 </code></pre>
 <p>A git commit object.</p>
