@@ -1001,6 +1001,7 @@ class GitIndex {
   }
 
   insert({ filepath, stats, oid, stage = 0 }) {
+    const statsGiven = Boolean(stats);
     if (!stats) {
       stats = {
         ctimeSeconds: 0,
@@ -1015,11 +1016,28 @@ class GitIndex {
         size: 0,
       };
     }
+    // A file system that cannot tell a file's mode reports none (0, or
+    // BrowserFS's -1).
+    const statsHaveMode = stats.mode > 0;
     stats = normalizeStats(stats);
     const bfilepath = Buffer.from(filepath);
     // Keep the skip-worktree bit of a path outside the sparse checkout.
     // Intent-to-add is cleared, since the path is now staged.
     const existing = stage === 0 ? this._entries.get(filepath) : undefined;
+    // In a conflict the path keeps the mode of our side, else of the base,
+    // else of their side, as git does.
+    const stagedEntry =
+      existing &&
+      (existing.stages[2] ||
+        existing.stages[1] ||
+        existing.stages[3] ||
+        existing);
+    // A caller that gives no stats did not look at the file.
+    const keepStagedMode =
+      statsGiven &&
+      !statsHaveMode &&
+      stagedEntry &&
+      stagedEntry.mode >> 12 === 0b1000;
     const entry = {
       ctimeSeconds: stats.ctimeSeconds,
       ctimeNanoseconds: stats.ctimeNanoseconds,
@@ -1029,8 +1047,10 @@ class GitIndex {
       ino: stats.ino,
       // We provide a fallback value for `mode` here because not all fs
       // implementations assign it, but we use it in GitTree.
+      // A file already staged keeps the mode it is staged with: only a file
+      // system that knows the executable bit can change it.
       // '100644' is for a "regular non-executable file"
-      mode: stats.mode || 0o100644,
+      mode: keepStagedMode ? stagedEntry.mode : stats.mode || 0o100644,
       uid: stats.uid,
       gid: stats.gid,
       size: stats.size,
@@ -5563,6 +5583,7 @@ class GitWalkerFs {
         this._fullpath = fullpath;
         this._type = false;
         this._mode = false;
+        this._modeUnknown = false;
         this._stat = false;
         this._content = false;
         this._oid = false;
@@ -5627,6 +5648,9 @@ class GitWalkerFs {
         type = 'special';
       }
       entry._type = type;
+      // A file system that cannot tell a file's mode reports none (0, or
+      // BrowserFS's -1).
+      entry._modeUnknown = !(stat.mode > 0);
       stat = normalizeStats(stat);
       entry._mode = stat.mode;
       // workaround for a BrowserFS edge case
@@ -5679,7 +5703,7 @@ class GitWalkerFs {
         { fs, gitdir, cache },
         async function (index) {
           const stage = index.entriesMap.get(entry._fullpath);
-          const { stats, filemode, changed } = await self._checkStats(
+          const { stats, trustMode, changed } = await self._checkStats(
             entry,
             stage
           );
@@ -5699,25 +5723,34 @@ class GitWalkerFs {
               // 2) and only if we need to (because other stats differ)
               // 3) and only if the caller opted in to refreshing the index
               // 4) and not for an intent-to-add entry, which inserting would stage
+              // 5) and not for a conflict entry, which inserting would resolve
               if (
                 self.refresh &&
                 stage &&
                 !stage.flags.intentToAdd &&
+                stage.flags.stage === 0 &&
                 oid === stage.oid &&
-                (!filemode || stats.mode === stage.mode) &&
-                compareStats(stats, stage, filemode, trustino())
+                (!trustMode || stats.mode === stage.mode) &&
+                compareStats(stats, stage, trustMode, trustino())
               ) {
+                // A refresh renews the cached stats of an unchanged file,
+                // never its mode.
+                const refreshedStats = { ...stats, mode: stage.mode };
                 if (self.flushed) {
                   // The walk is finished and `flush` already ran, so write
                   // it right away.
-                  index.insert({ filepath: entry._fullpath, stats, oid });
+                  index.insert({
+                    filepath: entry._fullpath,
+                    stats: refreshedStats,
+                    oid,
+                  });
                 } else {
                   // Queue the refresh so `flush` can write all of them to the
                   // index in one go when the walk is finished.
                   self.refreshQueue.push({
                     filepath: entry._fullpath,
                     stage,
-                    stats,
+                    stats: refreshedStats,
                     oid,
                   });
                 }
@@ -5784,8 +5817,11 @@ class GitWalkerFs {
     const stats = await entry.stat();
     const config = await this._getGitConfig(this.fs, this.gitdir);
     const filemode = await config.get('core.filemode');
-    const changed = !stage || compareStats(stats, stage, filemode, trustino());
-    return { stats, filemode, changed }
+    // With no mode from the file system there is none to compare, as with
+    // `core.filemode` false.
+    const trustMode = entry._modeUnknown ? false : filemode;
+    const changed = !stage || compareStats(stats, stage, trustMode, trustino());
+    return { stats, trustMode, changed }
   }
 
   async _hasCrlfInIndex(entry) {
@@ -8626,6 +8662,10 @@ async function _checkout({
                     // TODO: Figure out how git handles this internally.
                     if (mode === 0o100755) {
                       stats.mode = 0o755;
+                    } else if (!(stats.mode > 0)) {
+                      // A file system without modes cannot say the bit is gone,
+                      // or that the file is a symbolic link.
+                      stats.mode = mode;
                     }
                     // Submodules are present in the git index but use a unique mode different from trees
                     if (method === 'mkdir-index') {
@@ -9143,6 +9183,10 @@ async function updateWorkingDir(
   const stats = await fs.lstat(filepath);
   if (mode === 0o100755) {
     stats.mode = 0o755;
+  } else if (!(stats.mode > 0)) {
+    // A file system without modes cannot say the bit is gone, or that the
+    // file is a symbolic link.
+    stats.mode = mode;
   }
   if (method === 'mkdir-index') {
     stats.mode = 0o160000;
@@ -9524,7 +9568,23 @@ async function mergeTree({
                   index.insert({ filepath, oid: theirOid, stage: 3 });
                 }
               } else if (!abortOnConflict) {
-                index.insert({ filepath, oid: r.mergeResult.oid, stage: 0 });
+                // Stage the merged mode too: without stats the file would
+                // be staged as 100644.
+                index.insert({
+                  filepath,
+                  oid: r.mergeResult.oid,
+                  stats: {
+                    ctime: new Date(0),
+                    mtime: new Date(0),
+                    dev: 0,
+                    ino: 0,
+                    mode: r.mergeResult.mode,
+                    uid: 0,
+                    gid: 0,
+                    size: 0,
+                  },
+                  stage: 0,
+                });
               }
               return r.mergeResult
             })
@@ -17345,6 +17405,7 @@ async function resetIndex({
     const updatedGitdir = await discoverGitdir({ fsp: fs, dotgit: gitdir });
 
     let oid;
+    let commitMode;
     let workdirOid;
 
     try {
@@ -17364,13 +17425,15 @@ async function resetIndex({
     if (oid) {
       try {
         // Resolve blob
-        oid = await resolveFilepath({
+        const treeEntry = await resolveFilepathEntry({
           fs,
           cache,
           gitdir: updatedGitdir,
           oid,
           filepath,
         });
+        oid = treeEntry.oid;
+        commitMode = parseInt(treeEntry.mode, 8);
       } catch (e) {
         // The path is not in the commit, so reset it to a "deleted" state
         if (
@@ -17414,6 +17477,9 @@ async function resetIndex({
       async function (index) {
         index.delete({ filepath });
         if (oid) {
+          // The mode is the one the commit records: the working file only
+          // lends its stats.
+          stats.mode = commitMode;
           index.insert({ filepath, stats, oid });
         }
       }
@@ -18257,7 +18323,8 @@ async function status({
       (H || I || (await hasExactCasePath({ fs, dir, filepath })));
 
     const getWorkdirOid = async () => {
-      if (I && !compareStats(indexEntry, stats)) {
+      // With no mode from the file system there is none to compare.
+      if (I && !compareStats(indexEntry, stats, stats.mode > 0)) {
         return indexEntry.oid
       } else {
         // Read through the same core.autocrlf normalisation GitWalkerFs uses,
@@ -18781,7 +18848,7 @@ async function updateIndex$1({
   cache = {},
   filepath,
   oid,
-  mode,
+  mode = 0o100644,
   add,
   remove,
   force,
