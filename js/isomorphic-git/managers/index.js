@@ -4323,6 +4323,106 @@ class GitObject {
   }
 }
 
+const PackListCache = Symbol('PackListCache');
+const LooseObjectCache = Symbol('LooseObjectCache');
+
+// Keep `read` in `cache[symbol]` under `key`, unless `fresh` asks to read it again.
+// A failed read is not kept.
+function cached(cache, symbol, key, fresh, read) {
+  if (!cache[symbol]) cache[symbol] = new Map();
+  const map = cache[symbol];
+  let p = map.get(key);
+  if (!p || fresh) {
+    p = read();
+    map.set(key, p);
+    p.catch(() => {
+      if (map.get(key) === p) map.delete(key);
+    });
+  }
+  return p
+}
+
+/**
+ * The names of the pack indexes in `objects/pack`.
+ *
+ * The list is kept in the cache, so that each read of an object does not list the
+ * directory again. It is out of date once a pack is added or removed: a caller
+ * that does not find an object in the packs it lists asks again with `fresh`.
+ *
+ * @param {object} args
+ * @param {import('../models/FileSystem.js').FileSystem} args.fs
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @param {boolean} [args.fresh = false] - List the directory again.
+ * @returns {Promise<string[]>}
+ */
+function readPackList({ fs, cache, gitdir, fresh = false }) {
+  return cached(cache, PackListCache, gitdir, fresh, async () => {
+    const list = await fs.readdir(join(gitdir, 'objects/pack'));
+    return (list || []).filter(x => x.endsWith('.idx'))
+  })
+}
+
+/**
+ * Whether the cache holds the list of pack indexes, which an earlier read listed.
+ *
+ * Until it does, nothing that the cache keeps can be out of date, so a read
+ * checks nothing on disk and lists no loose object directory: a read with a new
+ * cache, as each command without one from its caller has, costs what it does
+ * without a cache.
+ *
+ * @param {object} args
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @returns {boolean}
+ */
+function hasPackList({ cache, gitdir }) {
+  return cache[PackListCache]?.has(gitdir) ?? false
+}
+
+/**
+ * Whether the loose object `oid` may be in its directory of `objects`.
+ *
+ * Most objects of a repository are packed, so most reads of a loose object fail.
+ * Once a read in a directory has failed, the directory is listed, and the list
+ * kept in the cache saves a failed read for each later object of it. Until then,
+ * the object may be there: the file is read as without a cache, so that a read
+ * that finds it costs no more. The list is out of date once an object is
+ * written: a caller that does not find an object reads it again without asking.
+ *
+ * @param {object} args
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @param {string} args.oid
+ * @returns {Promise<boolean>}
+ */
+async function mayHaveLooseObject({ cache, gitdir, oid }) {
+  const names = cache[LooseObjectCache]?.get(looseDirectory(gitdir, oid));
+  return names ? (await names).has(oid.slice(2)) : true
+}
+
+/**
+ * List the directory of `objects` of the loose object `oid`, which was not
+ * there, and keep the list in the cache for the next reads in that directory.
+ *
+ * @param {object} args
+ * @param {import('../models/FileSystem.js').FileSystem} args.fs
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @param {string} args.oid
+ * @returns {Promise<Set<string>>}
+ */
+function listLooseObjects({ fs, cache, gitdir, oid }) {
+  const dir = looseDirectory(gitdir, oid);
+  return cached(cache, LooseObjectCache, dir, false, async () => {
+    return new Set((await fs.readdir(dir)) || [])
+  })
+}
+
+function looseDirectory(gitdir, oid) {
+  return join(gitdir, 'objects', oid.slice(0, 2))
+}
+
 async function readObjectLoose({ fs, gitdir, oid }) {
   const source = `objects/${oid.slice(0, 2)}/${oid.slice(2)}`;
   const file = await fs.read(`${gitdir}/${source}`);
@@ -5163,11 +5263,12 @@ async function readObjectPacked({
   oid,
   format = 'content',
   getExternalRefDelta,
+  fresh = true,
+  checkPacks = false,
 }) {
   // Check to see if it's in a packfile.
   // Iterate through all the .idx files
-  let list = await fs.readdir(join(gitdir, 'objects/pack'));
-  list = list.filter(x => x.endsWith('.idx'));
+  const list = await readPackList({ fs, cache, gitdir, fresh });
   for (const filename of list) {
     const indexFile = `${gitdir}/objects/pack/${filename}`;
     const p = await readPackIndex({
@@ -5181,6 +5282,17 @@ async function readObjectPacked({
     if (p.offsets.has(oid)) {
       // Derive the .pack path from the .idx path
       const packFile = indexFile.replace(/idx$/, 'pack');
+      // The list of packs, and the index and pack read from them, are kept in the
+      // cache, so they outlive their files: `git gc` removes the packs that hold
+      // only unreachable objects. With `checkPacks`, when the list came from the
+      // cache, the index must still be on disk for the object to count as there.
+      // Git finds a pack by its index, and a pack whose index is gone is gone to
+      // it too, as when the pack is held open on Windows and only the index is
+      // removed. Without the index, the caller reads the list again and the
+      // object is not found.
+      if (checkPacks && !(await fs.exists(indexFile))) {
+        continue
+      }
       if (!p.pack) {
         const read = fs.read(packFile);
         p.pack = read;
@@ -5271,25 +5383,22 @@ async function _readObject({
   if (oid === '4b825dc642cb6eb9a060e54bf8d69288fbee4904') {
     result = { format: 'wrapped', object: Buffer.from(`tree 0\x00`) };
   }
-  // Look for it in the loose object directory.
+  // Look for it where the cache says it can be: in its loose object directory
+  // when it was listed there, then in the packs listed. The cache can be out of
+  // date, so when that fails, look everywhere, as without a cache.
   if (!result) {
-    result = await readObjectLoose({ fs, gitdir, oid });
-  }
-  // Check to see if it's in a packfile.
-  if (!result) {
-    result = await readObjectPacked({
-      fs,
-      cache,
-      gitdir,
-      oid,
-      getExternalRefDelta,
-    });
+    const args = { fs, cache, gitdir, oid, getExternalRefDelta };
+    result =
+      (await findObject({ ...args, fresh: false }).catch(() => null)) ||
+      (await findObject({ ...args, fresh: true }));
 
     if (!result) {
       throw new NotFoundError(oid)
     }
+  }
 
-    // Directly return packed result, as specified: packed objects always return the 'content' format.
+  // Directly return packed result, as specified: packed objects always return the 'content' format.
+  if (result.format === 'content') {
     return result
   }
 
@@ -5320,6 +5429,36 @@ async function _readObject({
   result.format = 'content';
 
   return result
+}
+
+// Read a loose object, or else a packed one. Unless `fresh`, skip the loose read
+// when the cached listing of its directory does not have it, and look only in
+// the packs that the cache lists. When an earlier read filled the cache, list the
+// directory once the loose read fails, and count a pack only if it is still on
+// disk.
+async function findObject({
+  fs,
+  cache,
+  gitdir,
+  oid,
+  getExternalRefDelta,
+  fresh,
+}) {
+  const warm = !fresh && hasPackList({ cache, gitdir });
+  if (fresh || (await mayHaveLooseObject({ cache, gitdir, oid }))) {
+    const result = await readObjectLoose({ fs, gitdir, oid });
+    if (result) return result
+    if (warm) await listLooseObjects({ fs, cache, gitdir, oid });
+  }
+  return readObjectPacked({
+    fs,
+    cache,
+    gitdir,
+    oid,
+    getExternalRefDelta,
+    fresh,
+    checkPacks: warm,
+  })
 }
 
 async function resolveCommit({ fs, cache, gitdir, oid }) {
