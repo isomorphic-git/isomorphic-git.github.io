@@ -114,6 +114,25 @@ import diff3Merge from 'diff3';
  */
 
 /**
+ * One line of a file, with the commit that last changed it.
+ *
+ * @typedef {Object} BlameEntry
+ * @property {string} text The line, without its trailing newline
+ * @property {string} oid SHA-1 object id of the commit that last changed the line
+ * @property {number} originalLine The number of the line in the file as that commit left it, counting from 1
+ * @property {Object} author
+ * @property {string} author.name The author's name
+ * @property {string} author.email The author's email
+ * @property {number} author.timestamp UTC Unix timestamp in seconds
+ * @property {number} author.timezoneOffset Timezone difference from UTC in minutes
+ * @property {Object} committer
+ * @property {string} committer.name The committer's name
+ * @property {string} committer.email The committer's email
+ * @property {number} committer.timestamp UTC Unix timestamp in seconds
+ * @property {number} committer.timezoneOffset Timezone difference from UTC in minutes
+ */
+
+/**
  * @typedef {Object} ServerRef - This object has the following schema:
  * @property {string} ref - The name of the ref
  * @property {string} oid - The SHA-1 object id the ref points to
@@ -4670,6 +4689,19 @@ class AmbiguousError extends BaseError {
 /** @type {'AmbiguousError'} */
 AmbiguousError.code = 'AmbiguousError';
 
+class BlameBinaryFileError extends BaseError {
+  /**
+   * @param {string} filepath
+   */
+  constructor(filepath) {
+    super(`Cannot blame ${filepath} because it is a binary file.`);
+    this.code = this.name = BlameBinaryFileError.code;
+    this.data = { filepath };
+  }
+}
+/** @type {'BlameBinaryFileError'} */
+BlameBinaryFileError.code = 'BlameBinaryFileError';
+
 class CheckoutConflictError extends BaseError {
   /**
    * @param {string[]} filepaths
@@ -5059,6 +5091,7 @@ var Errors = /*#__PURE__*/Object.freeze({
   __proto__: null,
   AlreadyExistsError: AlreadyExistsError,
   AmbiguousError: AmbiguousError,
+  BlameBinaryFileError: BlameBinaryFileError,
   CheckoutConflictError: CheckoutConflictError,
   CherryPickLocalChangesError: CherryPickLocalChangesError,
   CherryPickMergeCommitError: CherryPickMergeCommitError,
@@ -8339,6 +8372,437 @@ async function annotatedTag({
   }
 }
 
+class GitShallowManager {
+  /**
+   * Reads the `shallow` file in the Git repository and returns a set of object IDs (OIDs).
+   *
+   * @param {Object} args
+   * @param {FSClient} args.fs - A file system implementation.
+   * @param {string} [args.gitdir] - [required] The [git directory](dir-vs-gitdir.md) path
+   * @returns {Promise<Set<string>>} - A set of shallow object IDs.
+   */
+  static async read({ fs, gitdir }) {
+    const filepath = join(gitdir, 'shallow');
+    const oids = new Set();
+    await acquireLock(filepath, async function () {
+      const text = await fs.read(filepath, { encoding: 'utf8' });
+      if (text === null) return oids // no file
+      if (text.trim() === '') return oids // empty file
+      text
+        .trim()
+        .split('\n')
+        .map(oid => oids.add(oid));
+    });
+    return oids
+  }
+
+  /**
+   * Writes a set of object IDs (OIDs) to the `shallow` file in the Git repository.
+   * If the set is empty, the `shallow` file is removed.
+   *
+   * @param {Object} args
+   * @param {FSClient} args.fs - A file system implementation.
+   * @param {string} [args.gitdir] - [required] The [git directory](dir-vs-gitdir.md) path
+   * @param {Set<string>} args.oids - A set of shallow object IDs to write.
+   * @returns {Promise<void>}
+   */
+  static async write({ fs, gitdir, oids }) {
+    const filepath = join(gitdir, 'shallow');
+    if (oids.size > 0) {
+      const text = [...oids].join('\n') + '\n';
+      await acquireLock(filepath, async function () {
+        await fs.write(filepath, text, {
+          encoding: 'utf8',
+        });
+      });
+    } else {
+      // No shallows
+      await acquireLock(filepath, async function () {
+        await fs.rm(filepath);
+      });
+    }
+  }
+}
+
+// A line diff by the linear space algorithm of Eugene W. Myers,
+// Algorithmica 1 (1986), pages 251-266. https://doi.org/10.1007/BF01840446
+
+// How long to look for the shortest way through one stretch of changes. Past
+// this the stretch is cut in two where the search got furthest, which is fast
+// and still correct but may keep fewer lines than possible.
+const MAX_EDITS = 1024;
+
+// The middle snake of the paper: searches from both corners of the box until
+// the two paths meet, and returns a point that a shortest edit script goes
+// through. `forward` and `backward` hold, per diagonal, how far each search has
+// come. The backward search counts from the far corner. The diagonals are
+// always tried in the same order, so the same input gives the same result.
+function findMiddle(x, x0, x1, y, y0, y1, forward, backward, zero) {
+  const n = x1 - x0;
+  const m = y1 - y0;
+  const delta = n - m;
+  const odd = delta & 1;
+  let lastLo = 0;
+  let lastHi = -1;
+  // the point inside the box that the forward search has got furthest to
+  let reach = 0;
+  let reachI = 0;
+  for (let d = 0; d <= MAX_EDITS; d++) {
+    // Only the diagonals -m to n cross the box.
+    const lo = d <= m ? -d : -m + ((d - m) & 1);
+    const hi = d <= n ? d : n - ((d - n) & 1);
+    for (let k = hi; k >= lo; k -= 2) {
+      const fromLeft = k > -d && k > -m ? forward[zero + k - 1] + 1 : 0;
+      const fromAbove = k < d && k < n ? forward[zero + k + 1] : 0;
+      let i = Math.max(fromLeft, fromAbove);
+      let j = i - k;
+      while (i < n && j < m && x[x0 + i] === y[y0 + j]) {
+        i++;
+        j++;
+      }
+      forward[zero + k] = i;
+      const other = delta - k;
+      if (
+        odd &&
+        other >= lastLo &&
+        other <= lastHi &&
+        i + backward[zero + other] >= n
+      ) {
+        return [x0 + i, y0 + j]
+      }
+      if (i <= n && j <= m && i + j > reach) {
+        reach = i + j;
+        reachI = i;
+      }
+    }
+    for (let k = lo; k <= hi; k += 2) {
+      const fromRight = k > -d && k > -m ? backward[zero + k - 1] + 1 : 0;
+      const fromBelow = k < d && k < n ? backward[zero + k + 1] : 0;
+      let i = Math.max(fromRight, fromBelow);
+      let j = i - k;
+      while (i < n && j < m && x[x1 - 1 - i] === y[y1 - 1 - j]) {
+        i++;
+        j++;
+      }
+      backward[zero + k] = i;
+      const other = delta - k;
+      if (
+        !odd &&
+        other >= lo &&
+        other <= hi &&
+        i + forward[zero + other] >= n
+      ) {
+        return [x1 - i, y1 - j]
+      }
+    }
+    lastLo = lo;
+    lastHi = hi;
+  }
+  return [x0 + reachI, y0 + reach - reachI]
+}
+
+// A run of unpaired lines that is followed by a line equal to its first one
+// could just as well start one line later. Like other diff tools, settle on
+// the lowest place it can go.
+function slideDown(lines, pairs) {
+  let start = 0;
+  while (start < lines.length) {
+    let end = start;
+    while (end < lines.length && pairs[end] === -1) end++;
+    while (end > start && end < lines.length && lines[start] === lines[end]) {
+      pairs[start++] = pairs[end];
+      pairs[end++] = -1;
+      while (end < lines.length && pairs[end] === -1) end++;
+    }
+    start = end + 1;
+  }
+}
+
+/**
+ * Find the lines that two versions of a file have in common.
+ *
+ * @param {string[]} a - the lines of the old version
+ * @param {string[]} b - the lines of the new version
+ * @returns {Int32Array} for each line of `b`, the index of the line of `a` it was kept from, or -1 if the line is new
+ */
+function diffLines(a, b) {
+  // Compare numbers instead of strings, and leave out the lines that are
+  // only on one side: they cannot be part of what the versions share.
+  const ids = new Map();
+  for (const line of a) if (!ids.has(line)) ids.set(line, ids.size);
+  const inB = new Uint8Array(ids.size);
+  const y = [];
+  const yIndex = [];
+  b.forEach((line, j) => {
+    const id = ids.get(line);
+    if (id === undefined) return
+    inB[id] = 1;
+    y.push(id);
+    yIndex.push(j);
+  });
+  const x = [];
+  const xIndex = [];
+  a.forEach((line, i) => {
+    const id = ids.get(line);
+    if (!inB[id]) return
+    x.push(id);
+    xIndex.push(i);
+  });
+
+  const into = new Int32Array(a.length).fill(-1);
+  const forward = new Int32Array(x.length + y.length + 3);
+  const backward = new Int32Array(forward.length);
+  const zero = y.length + 1;
+  const boxes = [[0, x.length, 0, y.length]];
+  let box;
+  while ((box = boxes.pop())) {
+    let [x0, x1, y0, y1] = box;
+    while (x0 < x1 && y0 < y1 && x[x0] === y[y0]) {
+      into[xIndex[x0++]] = yIndex[y0++];
+    }
+    while (x0 < x1 && y0 < y1 && x[x1 - 1] === y[y1 - 1]) {
+      into[xIndex[--x1]] = yIndex[--y1];
+    }
+    if (x0 === x1 || y0 === y1) continue
+    const middle = findMiddle(x, x0, x1, y, y0, y1, forward, backward, zero);
+    boxes.push([x0, middle[0], y0, middle[1]], [middle[0], x1, middle[1], y1]);
+  }
+
+  slideDown(a, into);
+  const kept = new Int32Array(b.length).fill(-1);
+  into.forEach((j, i) => {
+    if (j !== -1) kept[j] = i;
+  });
+  slideDown(b, kept);
+  return kept
+}
+
+/**
+ * Determine whether a file is binary (and therefore not worth trying to merge automatically)
+ *
+ * @param {Uint8Array} buffer
+ *
+ * If it looks incredibly simple / naive to you, compare it with the original:
+ *
+ * // xdiff-interface.c
+ *
+ * #define FIRST_FEW_BYTES 8000
+ * int buffer_is_binary(const char *ptr, unsigned long size)
+ * {
+ *  if (FIRST_FEW_BYTES < size)
+ *   size = FIRST_FEW_BYTES;
+ *  return !!memchr(ptr, 0, size);
+ * }
+ *
+ * Yup, that's how git does it. We could try to be smarter
+ */
+function isBinary(buffer) {
+  // in canonical git, this check happens in builtins/merge-file.c
+  // but I think it's DRYer to do it here.
+  // The value picked is explained here: https://github.com/git/git/blob/ab15ad1a3b4b04a29415aef8c9afa2f64fc194a2/xdiff-interface.h#L12
+  const MAX_XDIFF_SIZE = 1024 * 1024 * 1023;
+  if (buffer.length > MAX_XDIFF_SIZE) return true
+  // check for null characters in the first 8000 bytes
+  return buffer.slice(0, 8000).some(value => value === 0)
+}
+
+// @ts-check
+
+// Each line keeps its line ending, so a last line without one is not equal to
+// the same line with one.
+function splitLines(text) {
+  const lines = [];
+  for (let start = 0; start < text.length; ) {
+    const end = text.indexOf('\n', start) + 1 || text.length;
+    lines.push(text.slice(start, end));
+    start = end;
+  }
+  return lines
+}
+
+/**
+ * @param {object} args
+ * @param {import('../models/FileSystem.js').FileSystem} args.fs
+ * @param {any} args.cache
+ * @param {string} args.gitdir
+ * @param {string} args.filepath
+ * @param {string} args.ref
+ *
+ * @returns {Promise<Array<BlameEntry>>}
+ */
+async function _blame({ fs, cache, gitdir, filepath, ref }) {
+  const shallowCommits = await GitShallowManager.read({ fs, gitdir });
+  const oid = await GitRefManager.resolve({ fs, gitdir, ref });
+  let commit = await _readCommit({ fs, cache, gitdir, oid });
+  const entry = await resolveFilepathEntry({
+    fs,
+    cache,
+    gitdir,
+    oid: commit.oid,
+    filepath,
+  });
+  if (entry.type !== 'blob') {
+    throw new ObjectTypeError(entry.oid, entry.type, 'blob', filepath)
+  }
+  let blobOid = entry.oid;
+  const { object: blob } = await _readObject({
+    fs,
+    cache,
+    gitdir,
+    oid: blobOid,
+  });
+  if (isBinary(blob)) throw new BlameBinaryFileError(filepath)
+
+  // Most commits leave most directories untouched, so each level of the path
+  // remembers the last tree it looked in.
+  const names = filepath.split('/');
+  const levels = names.map(() => ({}));
+  const findEntry = async treeOid => {
+    let found = { oid: treeOid, type: 'tree' };
+    for (let i = 0; i < names.length; i++) {
+      if (!found || found.type !== 'tree') return
+      const level = levels[i];
+      if (level.oid !== found.oid) {
+        const { tree } = await _readTree({ fs, cache, gitdir, oid: found.oid });
+        level.oid = found.oid;
+        level.entry = tree.find(child => child.path === names[i]);
+      }
+      found = level.entry;
+    }
+    return found
+  };
+
+  // Lines are compared byte for byte, whatever their encoding.
+  let lines = splitLines(blob.toString('latin1'));
+  const commits = new Array(lines.length);
+  const originalLines = new Array(lines.length);
+  // For each line of the version being looked at, the line of the blamed file
+  // it became, or -1 when that line already has its commit.
+  let finalLines = Int32Array.from(lines, (_, i) => i);
+  let unblamed = lines.length;
+
+  while (unblamed > 0) {
+    const parentOid = shallowCommits.has(commit.oid)
+      ? undefined
+      : commit.commit.parent[0];
+    const parent =
+      parentOid && (await _readCommit({ fs, cache, gitdir, oid: parentOid }));
+    const parentEntry = parent && (await findEntry(parent.commit.tree));
+    // The path may have been a directory or a submodule before. As in git, a
+    // change between file and symlink starts over too, even with the same blob.
+    const parentBlobOid =
+      parentEntry &&
+      parentEntry.type === 'blob' &&
+      (parentEntry.mode === '120000') === (entry.mode === '120000')
+        ? parentEntry.oid
+        : undefined;
+    if (parentBlobOid === blobOid) {
+      commit = parent;
+      continue
+    }
+
+    let parentLines = [];
+    let kept;
+    if (parentBlobOid) {
+      const { object } = await _readObject({
+        fs,
+        cache,
+        gitdir,
+        oid: parentBlobOid,
+      });
+      parentLines = splitLines(object.toString('latin1'));
+      kept = diffLines(parentLines, lines);
+    }
+    const parentFinalLines = new Int32Array(parentLines.length).fill(-1);
+    for (let i = 0; i < lines.length; i++) {
+      const finalLine = finalLines[i];
+      if (finalLine === -1) continue
+      if (kept && kept[i] !== -1) {
+        parentFinalLines[kept[i]] = finalLine;
+      } else {
+        commits[finalLine] = commit;
+        originalLines[finalLine] = i + 1;
+        unblamed--;
+      }
+    }
+    commit = parent;
+    blobOid = parentBlobOid;
+    lines = parentLines;
+    finalLines = parentFinalLines;
+  }
+
+  return splitLines(blob.toString('utf8')).map((text, i) => ({
+    text: text.endsWith('\n') ? text.slice(0, -1) : text,
+    oid: commits[i].oid,
+    originalLine: originalLines[i],
+    author: commits[i].commit.author,
+    committer: commits[i].commit.committer,
+  }))
+}
+
+// @ts-check
+
+/**
+ * Find the commit that last changed each line of a file
+ *
+ * Like `git blame --first-parent`, this walks back from `ref` along the first parent of each commit,
+ * so a line that came in through a merge is attributed to the merge commit.
+ *
+ * Renames are not followed: lines that are older than the file's current path are attributed to the commit that gave the file that path.
+ * In a shallow clone, lines older than the fetched history are attributed to the oldest commit there is.
+ * Where a line could be paired with more than one equal line, such as a blank line, the result can differ from git's.
+ * It can also differ where a commit moved a large block of lines, even if every line is unique.
+ * The author and committer are those recorded in the commit; `.mailmap` is not applied.
+ *
+ * @param {object} args
+ * @param {FsClient} args.fs - a file system client
+ * @param {string} [args.dir] - The [working tree](dir-vs-gitdir.md) directory path
+ * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
+ * @param {string} args.filepath - The path of the file, relative to the root of the repository
+ * @param {string} [args.ref = 'HEAD'] - The commit to read the file from and to begin walking backwards through the history from
+ * @param {object} [args.cache] - a [cache](cache.md) object
+ *
+ * @returns {Promise<Array<BlameEntry>>} Resolves to an array with one BlameEntry object per line of the file, in order
+ * @see BlameEntry
+ *
+ * @example
+ * let lines = await git.blame({
+ *   fs,
+ *   dir: '/tutorial',
+ *   filepath: 'README.md'
+ * })
+ * console.log(lines)
+ *
+ */
+async function blame({
+  fs,
+  dir,
+  gitdir = join(dir, '.git'),
+  filepath,
+  ref = 'HEAD',
+  cache = {},
+}) {
+  try {
+    assertParameter('fs', fs);
+    assertParameter('gitdir', gitdir);
+    assertParameter('filepath', filepath);
+    assertParameter('ref', ref);
+
+    const fsp = new FileSystem(fs);
+    const updatedGitdir = await discoverGitdir({ fsp, dotgit: gitdir });
+    return await _blame({
+      fs: fsp,
+      cache,
+      gitdir: updatedGitdir,
+      filepath,
+      ref,
+    })
+  } catch (err) {
+    err.caller = 'git.blame';
+    throw err
+  }
+}
+
 // @ts-check
 
 /**
@@ -11364,58 +11828,6 @@ function parseRemoteUrl({ url }) {
   }
 }
 
-class GitShallowManager {
-  /**
-   * Reads the `shallow` file in the Git repository and returns a set of object IDs (OIDs).
-   *
-   * @param {Object} args
-   * @param {FSClient} args.fs - A file system implementation.
-   * @param {string} [args.gitdir] - [required] The [git directory](dir-vs-gitdir.md) path
-   * @returns {Promise<Set<string>>} - A set of shallow object IDs.
-   */
-  static async read({ fs, gitdir }) {
-    const filepath = join(gitdir, 'shallow');
-    const oids = new Set();
-    await acquireLock(filepath, async function () {
-      const text = await fs.read(filepath, { encoding: 'utf8' });
-      if (text === null) return oids // no file
-      if (text.trim() === '') return oids // empty file
-      text
-        .trim()
-        .split('\n')
-        .map(oid => oids.add(oid));
-    });
-    return oids
-  }
-
-  /**
-   * Writes a set of object IDs (OIDs) to the `shallow` file in the Git repository.
-   * If the set is empty, the `shallow` file is removed.
-   *
-   * @param {Object} args
-   * @param {FSClient} args.fs - A file system implementation.
-   * @param {string} [args.gitdir] - [required] The [git directory](dir-vs-gitdir.md) path
-   * @param {Set<string>} args.oids - A set of shallow object IDs to write.
-   * @returns {Promise<void>}
-   */
-  static async write({ fs, gitdir, oids }) {
-    const filepath = join(gitdir, 'shallow');
-    if (oids.size > 0) {
-      const text = [...oids].join('\n') + '\n';
-      await acquireLock(filepath, async function () {
-        await fs.write(filepath, text, {
-          encoding: 'utf8',
-        });
-      });
-    } else {
-      // No shallows
-      await acquireLock(filepath, async function () {
-        await fs.rm(filepath);
-      });
-    }
-  }
-}
-
 function addCredentialUsername({ config, onAuth }) {
   if (!onAuth) return onAuth
 
@@ -11513,7 +11925,7 @@ function findSplit(str) {
   return Math.min(r, n) + 1 // \r or \n
 }
 
-function splitLines(input) {
+function splitLines$1(input) {
   const output = new FIFO();
   let tmp = ''
   ;(async () => {
@@ -12094,7 +12506,7 @@ async function _fetch({
   };
 
   if (onProgress || onMessage) {
-    const lines = splitLines(response.progress);
+    const lines = splitLines$1(response.progress);
     forAwait(lines, async line => {
       if (onMessage) await onMessage(line);
       if (onProgress) {
@@ -16428,7 +16840,7 @@ async function _push({
   });
   const { packfile, progress } = await GitSideBand.demux(res.body);
   if (onMessage) {
-    const lines = splitLines(progress);
+    const lines = splitLines$1(progress);
     forAwait(lines, async line => {
       await onMessage(line);
     });
@@ -19887,6 +20299,7 @@ var index = {
   addNote,
   addRemote,
   annotatedTag,
+  blame,
   branch,
   cherryPick,
   checkout,
@@ -19952,4 +20365,4 @@ var index = {
 };
 
 export default index;
-export { Errors, STAGE, TREE, WORKDIR, abortMerge, add, addNote, addRemote, annotatedTag, branch, checkout, cherryPick, clone, commit, currentBranch, deleteBranch, deleteRef, deleteRemote, deleteTag, expandOid, expandRef, fastForward, fetch, findMergeBase, findRoot, getConfig, getConfigAll, getRemoteInfo, getRemoteInfo2, hashBlob, indexPack, init, isDescendent, isIgnored, listBranches, listFiles, listNotes, listRefs, listRemotes, listServerRefs, listTags, log, merge, packObjects, pull, push, readBlob, readCommit, readNote, readObject, readTag, readTree, remove, removeNote, renameBranch, resetIndex, resolveRef, setConfig, stash, status, statusMatrix, tag, updateIndex$1 as updateIndex, version, walk, writeBlob, writeCommit, writeObject, writeRef, writeTag, writeTree };
+export { Errors, STAGE, TREE, WORKDIR, abortMerge, add, addNote, addRemote, annotatedTag, blame, branch, checkout, cherryPick, clone, commit, currentBranch, deleteBranch, deleteRef, deleteRemote, deleteTag, expandOid, expandRef, fastForward, fetch, findMergeBase, findRoot, getConfig, getConfigAll, getRemoteInfo, getRemoteInfo2, hashBlob, indexPack, init, isDescendent, isIgnored, listBranches, listFiles, listNotes, listRefs, listRemotes, listServerRefs, listTags, log, merge, packObjects, pull, push, readBlob, readCommit, readNote, readObject, readTag, readTree, remove, removeNote, renameBranch, resetIndex, resolveRef, setConfig, stash, status, statusMatrix, tag, updateIndex$1 as updateIndex, version, walk, writeBlob, writeCommit, writeObject, writeRef, writeTag, writeTree };

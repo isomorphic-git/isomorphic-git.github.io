@@ -428,6 +428,35 @@ export type ReadCommitResult = {
      */
     payload: string;
 };
+/**
+ * One line of a file, with the commit that last changed it.
+ */
+export type BlameEntry = {
+    /**
+     * The line, without its trailing newline
+     */
+    text: string;
+    /**
+     * SHA-1 object id of the commit that last changed the line
+     */
+    oid: string;
+    /**
+     * The number of the line in the file as that commit left it, counting from 1
+     */
+    originalLine: number;
+    author: {
+        name: string;
+        email: string;
+        timestamp: number;
+        timezoneOffset: number;
+    };
+    committer: {
+        name: string;
+        email: string;
+        timestamp: number;
+        timezoneOffset: number;
+    };
+};
 export type Walker = {
     /**
      * ('GitWalkerSymbol')
@@ -643,6 +672,7 @@ declare namespace index {
     export { addNote };
     export { addRemote };
     export { annotatedTag };
+    export { blame };
     export { branch };
     export { cherryPick };
     export { checkout };
@@ -710,6 +740,7 @@ export var Errors: Readonly<{
     __proto__: null;
     AlreadyExistsError: typeof AlreadyExistsError;
     AmbiguousError: typeof AmbiguousError;
+    BlameBinaryFileError: typeof BlameBinaryFileError;
     CheckoutConflictError: typeof CheckoutConflictError;
     CherryPickLocalChangesError: typeof CherryPickLocalChangesError;
     CherryPickMergeCommitError: typeof CherryPickMergeCommitError;
@@ -966,6 +997,46 @@ export function annotatedTag({ fs: _fs, onSign, dir, gitdir, ref, tagger: _tagge
     force?: boolean | undefined;
     cache?: object;
 }): Promise<void>;
+/**
+ * Find the commit that last changed each line of a file
+ *
+ * Like `git blame --first-parent`, this walks back from `ref` along the first parent of each commit,
+ * so a line that came in through a merge is attributed to the merge commit.
+ *
+ * Renames are not followed: lines that are older than the file's current path are attributed to the commit that gave the file that path.
+ * In a shallow clone, lines older than the fetched history are attributed to the oldest commit there is.
+ * Where a line could be paired with more than one equal line, such as a blank line, the result can differ from git's.
+ * It can also differ where a commit moved a large block of lines, even if every line is unique.
+ * The author and committer are those recorded in the commit; `.mailmap` is not applied.
+ *
+ * @param {object} args
+ * @param {FsClient} args.fs - a file system client
+ * @param {string} [args.dir] - The [working tree](dir-vs-gitdir.md) directory path
+ * @param {string} [args.gitdir=join(dir,'.git')] - [required] The [git directory](dir-vs-gitdir.md) path
+ * @param {string} args.filepath - The path of the file, relative to the root of the repository
+ * @param {string} [args.ref = 'HEAD'] - The commit to read the file from and to begin walking backwards through the history from
+ * @param {object} [args.cache] - a [cache](cache.md) object
+ *
+ * @returns {Promise<Array<BlameEntry>>} Resolves to an array with one BlameEntry object per line of the file, in order
+ * @see BlameEntry
+ *
+ * @example
+ * let lines = await git.blame({
+ *   fs,
+ *   dir: '/tutorial',
+ *   filepath: 'README.md'
+ * })
+ * console.log(lines)
+ *
+ */
+export function blame({ fs, dir, gitdir, filepath, ref, cache, }: {
+    fs: FsClient;
+    dir?: string | undefined;
+    gitdir?: string | undefined;
+    filepath: string;
+    ref?: string | undefined;
+    cache?: object;
+}): Promise<Array<BlameEntry>>;
 /**
  * Create a branch
  *
@@ -3990,6 +4061,21 @@ declare namespace AmbiguousError {
     let code_1: "AmbiguousError";
     export { code_1 as code };
 }
+declare class BlameBinaryFileError extends BaseError {
+    /**
+     * @param {string} filepath
+     */
+    constructor(filepath: string);
+    code: "BlameBinaryFileError";
+    name: "BlameBinaryFileError";
+    data: {
+        filepath: string;
+    };
+}
+declare namespace BlameBinaryFileError {
+    let code_2: "BlameBinaryFileError";
+    export { code_2 as code };
+}
 declare class CheckoutConflictError extends BaseError {
     /**
      * @param {string[]} filepaths
@@ -4002,8 +4088,8 @@ declare class CheckoutConflictError extends BaseError {
     };
 }
 declare namespace CheckoutConflictError {
-    let code_2: "CheckoutConflictError";
-    export { code_2 as code };
+    let code_3: "CheckoutConflictError";
+    export { code_3 as code };
 }
 declare class CherryPickLocalChangesError extends BaseError {
     /**
@@ -4017,8 +4103,8 @@ declare class CherryPickLocalChangesError extends BaseError {
     };
 }
 declare namespace CherryPickLocalChangesError {
-    let code_3: "CherryPickLocalChangesError";
-    export { code_3 as code };
+    let code_4: "CherryPickLocalChangesError";
+    export { code_4 as code };
 }
 declare class CherryPickMergeCommitError extends BaseError {
     /**
@@ -4034,8 +4120,8 @@ declare class CherryPickMergeCommitError extends BaseError {
     };
 }
 declare namespace CherryPickMergeCommitError {
-    let code_4: "CherryPickMergeCommitError";
-    export { code_4 as code };
+    let code_5: "CherryPickMergeCommitError";
+    export { code_5 as code };
 }
 declare class CherryPickRootCommitError extends BaseError {
     /**
@@ -4049,8 +4135,8 @@ declare class CherryPickRootCommitError extends BaseError {
     };
 }
 declare namespace CherryPickRootCommitError {
-    let code_5: "CherryPickRootCommitError";
-    export { code_5 as code };
+    let code_6: "CherryPickRootCommitError";
+    export { code_6 as code };
 }
 declare class CommitNotFetchedError extends BaseError {
     /**
@@ -4066,8 +4152,8 @@ declare class CommitNotFetchedError extends BaseError {
     };
 }
 declare namespace CommitNotFetchedError {
-    let code_6: "CommitNotFetchedError";
-    export { code_6 as code };
+    let code_7: "CommitNotFetchedError";
+    export { code_7 as code };
 }
 declare class DecompressionError extends BaseError {
     /**
@@ -4081,8 +4167,8 @@ declare class DecompressionError extends BaseError {
     };
 }
 declare namespace DecompressionError {
-    let code_7: "DecompressionError";
-    export { code_7 as code };
+    let code_8: "DecompressionError";
+    export { code_8 as code };
 }
 declare class EmptyCommitError extends BaseError {
     constructor();
@@ -4091,8 +4177,8 @@ declare class EmptyCommitError extends BaseError {
     data: {};
 }
 declare namespace EmptyCommitError {
-    let code_8: "EmptyCommitError";
-    export { code_8 as code };
+    let code_9: "EmptyCommitError";
+    export { code_9 as code };
 }
 declare class EmptyServerResponseError extends BaseError {
     constructor();
@@ -4101,8 +4187,8 @@ declare class EmptyServerResponseError extends BaseError {
     data: {};
 }
 declare namespace EmptyServerResponseError {
-    let code_9: "EmptyServerResponseError";
-    export { code_9 as code };
+    let code_10: "EmptyServerResponseError";
+    export { code_10 as code };
 }
 declare class FastForwardError extends BaseError {
     constructor();
@@ -4111,8 +4197,8 @@ declare class FastForwardError extends BaseError {
     data: {};
 }
 declare namespace FastForwardError {
-    let code_10: "FastForwardError";
-    export { code_10 as code };
+    let code_11: "FastForwardError";
+    export { code_11 as code };
 }
 declare class GitPushError extends BaseError {
     /**
@@ -4128,8 +4214,8 @@ declare class GitPushError extends BaseError {
     };
 }
 declare namespace GitPushError {
-    let code_11: "GitPushError";
-    export { code_11 as code };
+    let code_12: "GitPushError";
+    export { code_12 as code };
 }
 declare class HttpError extends BaseError {
     /**
@@ -4147,8 +4233,8 @@ declare class HttpError extends BaseError {
     };
 }
 declare namespace HttpError {
-    let code_12: "HttpError";
-    export { code_12 as code };
+    let code_13: "HttpError";
+    export { code_13 as code };
 }
 declare class InternalError extends BaseError {
     /**
@@ -4162,8 +4248,8 @@ declare class InternalError extends BaseError {
     };
 }
 declare namespace InternalError {
-    let code_13: "InternalError";
-    export { code_13 as code };
+    let code_14: "InternalError";
+    export { code_14 as code };
 }
 declare class InvalidFilepathError extends BaseError {
     /**
@@ -4177,8 +4263,8 @@ declare class InvalidFilepathError extends BaseError {
     };
 }
 declare namespace InvalidFilepathError {
-    let code_14: "InvalidFilepathError";
-    export { code_14 as code };
+    let code_15: "InvalidFilepathError";
+    export { code_15 as code };
 }
 declare class InvalidOidError extends BaseError {
     /**
@@ -4192,8 +4278,8 @@ declare class InvalidOidError extends BaseError {
     };
 }
 declare namespace InvalidOidError {
-    let code_15: "InvalidOidError";
-    export { code_15 as code };
+    let code_16: "InvalidOidError";
+    export { code_16 as code };
 }
 declare class InvalidRefNameError extends BaseError {
     /**
@@ -4210,8 +4296,8 @@ declare class InvalidRefNameError extends BaseError {
     };
 }
 declare namespace InvalidRefNameError {
-    let code_16: "InvalidRefNameError";
-    export { code_16 as code };
+    let code_17: "InvalidRefNameError";
+    export { code_17 as code };
 }
 declare class MaxDepthError extends BaseError {
     /**
@@ -4225,8 +4311,8 @@ declare class MaxDepthError extends BaseError {
     };
 }
 declare namespace MaxDepthError {
-    let code_17: "MaxDepthError";
-    export { code_17 as code };
+    let code_18: "MaxDepthError";
+    export { code_18 as code };
 }
 declare class MergeNotSupportedError extends BaseError {
     constructor();
@@ -4235,8 +4321,8 @@ declare class MergeNotSupportedError extends BaseError {
     data: {};
 }
 declare namespace MergeNotSupportedError {
-    let code_18: "MergeNotSupportedError";
-    export { code_18 as code };
+    let code_19: "MergeNotSupportedError";
+    export { code_19 as code };
 }
 declare class MergeConflictError extends BaseError {
     /**
@@ -4256,8 +4342,8 @@ declare class MergeConflictError extends BaseError {
     };
 }
 declare namespace MergeConflictError {
-    let code_19: "MergeConflictError";
-    export { code_19 as code };
+    let code_20: "MergeConflictError";
+    export { code_20 as code };
 }
 declare class MissingNameError extends BaseError {
     /**
@@ -4271,8 +4357,8 @@ declare class MissingNameError extends BaseError {
     };
 }
 declare namespace MissingNameError {
-    let code_20: "MissingNameError";
-    export { code_20 as code };
+    let code_21: "MissingNameError";
+    export { code_21 as code };
 }
 declare class MissingParameterError extends BaseError {
     /**
@@ -4286,8 +4372,8 @@ declare class MissingParameterError extends BaseError {
     };
 }
 declare namespace MissingParameterError {
-    let code_21: "MissingParameterError";
-    export { code_21 as code };
+    let code_22: "MissingParameterError";
+    export { code_22 as code };
 }
 declare class MultipleGitError extends BaseError {
     /**
@@ -4303,8 +4389,8 @@ declare class MultipleGitError extends BaseError {
     errors: Error[];
 }
 declare namespace MultipleGitError {
-    let code_22: "MultipleGitError";
-    export { code_22 as code };
+    let code_23: "MultipleGitError";
+    export { code_23 as code };
 }
 declare class NoRefspecError extends BaseError {
     /**
@@ -4318,8 +4404,8 @@ declare class NoRefspecError extends BaseError {
     };
 }
 declare namespace NoRefspecError {
-    let code_23: "NoRefspecError";
-    export { code_23 as code };
+    let code_24: "NoRefspecError";
+    export { code_24 as code };
 }
 declare class NotFoundError extends BaseError {
     /**
@@ -4333,8 +4419,8 @@ declare class NotFoundError extends BaseError {
     };
 }
 declare namespace NotFoundError {
-    let code_24: "NotFoundError";
-    export { code_24 as code };
+    let code_25: "NotFoundError";
+    export { code_25 as code };
 }
 declare class ObjectTypeError extends BaseError {
     /**
@@ -4354,8 +4440,8 @@ declare class ObjectTypeError extends BaseError {
     };
 }
 declare namespace ObjectTypeError {
-    let code_25: "ObjectTypeError";
-    export { code_25 as code };
+    let code_26: "ObjectTypeError";
+    export { code_26 as code };
 }
 declare class ParseError extends BaseError {
     /**
@@ -4371,8 +4457,8 @@ declare class ParseError extends BaseError {
     };
 }
 declare namespace ParseError {
-    let code_26: "ParseError";
-    export { code_26 as code };
+    let code_27: "ParseError";
+    export { code_27 as code };
 }
 declare class PushRejectedError extends BaseError {
     /**
@@ -4386,8 +4472,8 @@ declare class PushRejectedError extends BaseError {
     };
 }
 declare namespace PushRejectedError {
-    let code_27: "PushRejectedError";
-    export { code_27 as code };
+    let code_28: "PushRejectedError";
+    export { code_28 as code };
 }
 declare class RemoteCapabilityError extends BaseError {
     /**
@@ -4403,8 +4489,8 @@ declare class RemoteCapabilityError extends BaseError {
     };
 }
 declare namespace RemoteCapabilityError {
-    let code_28: "RemoteCapabilityError";
-    export { code_28 as code };
+    let code_29: "RemoteCapabilityError";
+    export { code_29 as code };
 }
 declare class SmartHttpError extends BaseError {
     /**
@@ -4420,8 +4506,8 @@ declare class SmartHttpError extends BaseError {
     };
 }
 declare namespace SmartHttpError {
-    let code_29: "SmartHttpError";
-    export { code_29 as code };
+    let code_30: "SmartHttpError";
+    export { code_30 as code };
 }
 declare class UnknownTransportError extends BaseError {
     /**
@@ -4439,8 +4525,8 @@ declare class UnknownTransportError extends BaseError {
     };
 }
 declare namespace UnknownTransportError {
-    let code_30: "UnknownTransportError";
-    export { code_30 as code };
+    let code_31: "UnknownTransportError";
+    export { code_31 as code };
 }
 declare class UnsafeFilepathError extends BaseError {
     /**
@@ -4454,8 +4540,8 @@ declare class UnsafeFilepathError extends BaseError {
     };
 }
 declare namespace UnsafeFilepathError {
-    let code_31: "UnsafeFilepathError";
-    export { code_31 as code };
+    let code_32: "UnsafeFilepathError";
+    export { code_32 as code };
 }
 declare class UrlParseError extends BaseError {
     /**
@@ -4469,8 +4555,8 @@ declare class UrlParseError extends BaseError {
     };
 }
 declare namespace UrlParseError {
-    let code_32: "UrlParseError";
-    export { code_32 as code };
+    let code_33: "UrlParseError";
+    export { code_33 as code };
 }
 declare class UserCanceledError extends BaseError {
     constructor();
@@ -4479,8 +4565,8 @@ declare class UserCanceledError extends BaseError {
     data: {};
 }
 declare namespace UserCanceledError {
-    let code_33: "UserCanceledError";
-    export { code_33 as code };
+    let code_34: "UserCanceledError";
+    export { code_34 as code };
 }
 declare class UnmergedPathsError extends BaseError {
     /**
@@ -4494,8 +4580,8 @@ declare class UnmergedPathsError extends BaseError {
     };
 }
 declare namespace UnmergedPathsError {
-    let code_34: "UnmergedPathsError";
-    export { code_34 as code };
+    let code_35: "UnmergedPathsError";
+    export { code_35 as code };
 }
 declare class IndexResetError extends BaseError {
     /**
@@ -4509,8 +4595,8 @@ declare class IndexResetError extends BaseError {
     };
 }
 declare namespace IndexResetError {
-    let code_35: "IndexResetError";
-    export { code_35 as code };
+    let code_36: "IndexResetError";
+    export { code_36 as code };
 }
 declare class NoCommitError extends BaseError {
     /**
@@ -4524,8 +4610,8 @@ declare class NoCommitError extends BaseError {
     };
 }
 declare namespace NoCommitError {
-    let code_36: "NoCommitError";
-    export { code_36 as code };
+    let code_37: "NoCommitError";
+    export { code_37 as code };
 }
 /**
  * @typedef {Object} GitProgressEvent
@@ -4622,6 +4708,24 @@ declare namespace NoCommitError {
  * @property {CommitObject} commit - the parsed commit object
  * @property {string} payload - Verification payload without signature headers, preserving
  * stored content
+ */
+/**
+ * One line of a file, with the commit that last changed it.
+ *
+ * @typedef {Object} BlameEntry
+ * @property {string} text The line, without its trailing newline
+ * @property {string} oid SHA-1 object id of the commit that last changed the line
+ * @property {number} originalLine The number of the line in the file as that commit left it, counting from 1
+ * @property {Object} author
+ * @property {string} author.name The author's name
+ * @property {string} author.email The author's email
+ * @property {number} author.timestamp UTC Unix timestamp in seconds
+ * @property {number} author.timezoneOffset Timezone difference from UTC in minutes
+ * @property {Object} committer
+ * @property {string} committer.name The committer's name
+ * @property {string} committer.email The committer's email
+ * @property {number} committer.timestamp UTC Unix timestamp in seconds
+ * @property {number} committer.timezoneOffset Timezone difference from UTC in minutes
  */
 /**
  * @typedef {Object} ServerRef - This object has the following schema:

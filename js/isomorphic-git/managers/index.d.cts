@@ -179,6 +179,35 @@ export type ReadCommitResult = {
     payload: string;
 };
 /**
+ * One line of a file, with the commit that last changed it.
+ */
+export type BlameEntry = {
+    /**
+     * The line, without its trailing newline
+     */
+    text: string;
+    /**
+     * SHA-1 object id of the commit that last changed the line
+     */
+    oid: string;
+    /**
+     * The number of the line in the file as that commit left it, counting from 1
+     */
+    originalLine: number;
+    author: {
+        name: string;
+        email: string;
+        timestamp: number;
+        timezoneOffset: number;
+    };
+    committer: {
+        name: string;
+        email: string;
+        timestamp: number;
+        timezoneOffset: number;
+    };
+};
+/**
  * - This object has the following schema:
  */
 export type ServerRef = {
