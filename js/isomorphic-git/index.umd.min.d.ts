@@ -31,6 +31,27 @@ export type ReadTreeResult = {
     tree: TreeObject;
 };
 /**
+ * - This object has the following schema:
+ */
+export type ServerRef = {
+    /**
+     * - The name of the ref
+     */
+    ref: string;
+    /**
+     * - The SHA-1 object id the ref points to
+     */
+    oid: string;
+    /**
+     * - The target ref pointed to by a symbolic ref
+     */
+    target?: string | undefined;
+    /**
+     * - If the oid is the SHA-1 object id of an annotated tag, this is the SHA-1 object id that the annotated tag points to
+     */
+    peeled?: string | undefined;
+};
+/**
  * - The object returned has the following schema:
  */
 export type FetchResult = {
@@ -153,27 +174,6 @@ export type HashBlobResult = {
      * - The format of the object
      */
     format: "wrapped";
-};
-/**
- * - This object has the following schema:
- */
-export type ServerRef = {
-    /**
-     * - The name of the ref
-     */
-    ref: string;
-    /**
-     * - The SHA-1 object id the ref points to
-     */
-    oid: string;
-    /**
-     * - The target ref pointed to by a symbolic ref
-     */
-    target?: string | undefined;
-    /**
-     * - If the oid is the SHA-1 object id of an annotated tag, this is the SHA-1 object id that the annotated tag points to
-     */
-    peeled?: string | undefined;
 };
 /**
  * The packObjects command returns an object with two properties:
@@ -1218,6 +1218,7 @@ export function cherryPick({ fs: _fs, dir, gitdir, oid, cache, committer, dryRun
  * @param {string[]} [args.exclude = []] - A list of branches or tags. Instructs the remote server not to send us any commits reachable from these refs.
  * @param {boolean} [args.relative = false] - Changes the meaning of `depth` to be measured from the current shallow depth rather than from the branch tip.
  * @param {Object<string, string>} [args.headers = {}] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {object} [args.cache] - a [cache](cache.md) object
  * @param {boolean} [args.nonBlocking = false] - if true, checkout will happen non-blockingly (useful for long-running operations blocking the thread in browser environments)
  * @param {number} [args.batchSize = 100] - If args.nonBlocking is true, batchSize is the number of files to process at a time avoid blocking the executing thread. The default value of 100 is a good starting point.
@@ -1237,7 +1238,7 @@ export function cherryPick({ fs: _fs, dir, gitdir, oid, cache, committer, dryRun
  * console.log('done')
  *
  */
-export function clone({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, onPostCheckout, dir, gitdir, url, corsProxy, ref, remote, depth, since, exclude, relative, singleBranch, noCheckout, noTags, noHooks, noConfig, headers, cache, nonBlocking, batchSize, }: {
+export function clone({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, onPostCheckout, dir, gitdir, url, corsProxy, ref, remote, depth, since, exclude, relative, singleBranch, noCheckout, noTags, noHooks, noConfig, headers, protocolVersion, cache, nonBlocking, batchSize, }: {
     fs: FsClient;
     http: HttpClient;
     onProgress?: ProgressCallback | undefined;
@@ -1264,6 +1265,7 @@ export function clone({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, 
     headers?: {
         [x: string]: string;
     } | undefined;
+    protocolVersion?: 2 | 1 | undefined;
     cache?: object;
     nonBlocking?: boolean | undefined;
     batchSize?: number | undefined;
@@ -1525,6 +1527,7 @@ export function expandRef({ fs, dir, gitdir, ref }: {
  * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Overrides value in repo config.
  * @param {boolean} [args.singleBranch = false] - Instead of the default behavior of fetching all the branches, only fetch a single branch.
  * @param {Object<string, string>} [args.headers] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {object} [args.cache] - a [cache](cache.md) object
  *
  * @returns {Promise<void>} Resolves successfully when pull operation completes
@@ -1540,7 +1543,7 @@ export function expandRef({ fs, dir, gitdir, ref }: {
  * console.log('done')
  *
  */
-export function fastForward({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, dir, gitdir, ref, url, remote, remoteRef, corsProxy, singleBranch, headers, cache, }: {
+export function fastForward({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, dir, gitdir, ref, url, remote, remoteRef, corsProxy, singleBranch, headers, protocolVersion, cache, }: {
     fs: FsClient;
     http: HttpClient;
     onProgress?: ProgressCallback | undefined;
@@ -1559,6 +1562,7 @@ export function fastForward({ fs, http, onProgress, onMessage, onAuth, onAuthSuc
     headers?: {
         [x: string]: string;
     } | undefined;
+    protocolVersion?: 2 | 1 | undefined;
     cache?: object;
 }): Promise<void>;
 /**
@@ -1598,6 +1602,7 @@ export function fastForward({ fs, http, onProgress, onMessage, onAuth, onAuthSuc
  * @param {boolean} [args.pruneTags = false] - Prune local tags that don’t exist on the remote, and force-update those tags that differ
  * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Overrides value in repo config.
  * @param {Object<string, string>} [args.headers] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {object} [args.cache] - a [cache](cache.md) object
  *
  * @returns {Promise<FetchResult>} Resolves successfully when fetch completes
@@ -1618,7 +1623,7 @@ export function fastForward({ fs, http, onProgress, onMessage, onAuth, onAuthSuc
  * console.log(result)
  *
  */
-export function fetch({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, dir, gitdir, ref, remote, remoteRef, url, corsProxy, depth, since, exclude, relative, tags, singleBranch, headers, prune, pruneTags, cache, }: {
+export function fetch({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, dir, gitdir, ref, remote, remoteRef, url, corsProxy, depth, since, exclude, relative, tags, singleBranch, headers, protocolVersion, prune, pruneTags, cache, }: {
     fs: FsClient;
     http: HttpClient;
     onProgress?: ProgressCallback | undefined;
@@ -1644,6 +1649,7 @@ export function fetch({ fs, http, onProgress, onMessage, onAuth, onAuthSuccess, 
     headers?: {
         [x: string]: string;
     } | undefined;
+    protocolVersion?: 2 | 1 | undefined;
     cache?: object;
 }): Promise<FetchResult>;
 /**
@@ -2498,6 +2504,7 @@ export function packObjects({ fs, dir, gitdir, oids, write, cache, }: {
  * @param {boolean} [args.fastForward = true] -  If false, only create merge commits.
  * @param {boolean} [args.fastForwardOnly = false] - Only perform simple fast-forward merges. (Don't create merge commits.)
  * @param {Object<string, string>} [args.headers] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {Object} [args.author] - The details about the author.
  * @param {string} [args.author.name] - Default is `user.name` config.
  * @param {string} [args.author.email] - Default is `user.email` config.
@@ -2524,7 +2531,7 @@ export function packObjects({ fs, dir, gitdir, oids, write, cache, }: {
  * console.log('done')
  *
  */
-export function pull({ fs: _fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, dir, gitdir, ref, url, remote, remoteRef, prune, pruneTags, fastForward, fastForwardOnly, corsProxy, singleBranch, headers, author: _author, committer: _committer, signingKey, cache, }: {
+export function pull({ fs: _fs, http, onProgress, onMessage, onAuth, onAuthSuccess, onAuthFailure, dir, gitdir, ref, url, remote, remoteRef, prune, pruneTags, fastForward, fastForwardOnly, corsProxy, singleBranch, headers, protocolVersion, author: _author, committer: _committer, signingKey, cache, }: {
     fs: FsClient;
     http: HttpClient;
     onProgress?: ProgressCallback | undefined;
@@ -2547,6 +2554,7 @@ export function pull({ fs: _fs, http, onProgress, onMessage, onAuth, onAuthSucce
     headers?: {
         [x: string]: string;
     } | undefined;
+    protocolVersion?: 2 | 1 | undefined;
     author?: {
         name?: string | undefined;
         email?: string | undefined;

@@ -11096,16 +11096,6 @@ async function _currentBranch({
   return fullname ? ref : abbreviateRef(ref)
 }
 
-function translateSSHtoHTTP(url) {
-  // handle "shorter scp-like syntax". The user is dropped: it names an ssh
-  // account and means nothing over https, which is what the old expression did
-  // for `git@` too.
-  url = url.replace(/^[^/@:]+@([^/@:]+):/, 'https://$1/');
-  // handle proper SSH URLs
-  url = url.replace(/^ssh:\/\//, 'https://');
-  return url
-}
-
 function calculateBasicAuthHeader({ username = '', password = '' }) {
   return `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`
 }
@@ -11650,6 +11640,144 @@ class GitRemoteHTTP {
 }
 
 /**
+ * @typedef {Object} ServerRef - This object has the following schema:
+ * @property {string} ref - The name of the ref
+ * @property {string} oid - The SHA-1 object id the ref points to
+ * @property {string} [target] - The target ref pointed to by a symbolic ref
+ * @property {string} [peeled] - If the oid is the SHA-1 object id of an annotated tag, this is the SHA-1 object id that the annotated tag points to
+ */
+
+async function parseListRefsResponse(stream) {
+  const read = GitPktLine.streamReader(stream);
+
+  // TODO: when we re-write everything to minimize memory usage,
+  // we could make this a generator
+  const refs = [];
+
+  let line;
+  let isComplete = false;
+  while (true) {
+    line = await read();
+    if (line === true) break
+    isComplete = line === null;
+    if (isComplete) continue
+    line = line.toString('utf8').replace(/\n$/, '');
+    const [oid, ref, ...attrs] = line.split(' ');
+    const r = { ref, oid };
+    for (const attr of attrs) {
+      const [name, value] = attr.split(':');
+      if (name === 'symref-target') {
+        r.target = value;
+      } else if (name === 'peeled') {
+        r.peeled = value;
+      }
+    }
+    refs.push(r);
+  }
+  // An incomplete list looks as if the server has fewer refs
+  if (stream.error) throw stream.error
+  if (!isComplete) throw new ParseError('flush-pkt', 'end of the list of refs')
+
+  return refs
+}
+
+const pkg = {
+  name: 'isomorphic-git',
+  version: '0.0.0-development',
+  agent: 'git/isomorphic-git@0.0.0-development',
+};
+
+/**
+ * @param {object} args
+ * @param {string} [args.prefix] - Only list refs that start with this prefix
+ * @param {boolean} [args.symrefs = false] - Include symbolic ref targets
+ * @param {boolean} [args.peelTags = false] - Include peeled tags values
+ * @returns {Uint8Array[]}
+ */
+async function writeListRefsRequest({ prefix, symrefs, peelTags }) {
+  const packstream = [];
+  // command
+  packstream.push(GitPktLine.encode('command=ls-refs\n'));
+  // capability-list
+  packstream.push(GitPktLine.encode(`agent=${pkg.agent}\n`));
+  // [command-args]
+  if (peelTags || symrefs || prefix) {
+    packstream.push(GitPktLine.delim());
+  }
+  if (peelTags) packstream.push(GitPktLine.encode('peel'));
+  if (symrefs) packstream.push(GitPktLine.encode('symrefs'));
+  for (const refPrefix of [prefix].flat()) {
+    if (refPrefix) packstream.push(GitPktLine.encode(`ref-prefix ${refPrefix}`));
+  }
+  packstream.push(GitPktLine.flush());
+  return packstream
+}
+
+// @ts-check
+
+/**
+ * Gets the refs with protocol version 2, and returns what the ref advertisement of version 1 has.
+ *
+ * @param {object} args
+ * @param {HttpClient} args.http
+ * @param {string} [args.corsProxy]
+ * @param {string} args.url
+ * @param {GitAuth} args.auth
+ * @param {Object<string, string>} args.headers
+ * @param {Object<string, string | true>} args.capabilities2
+ * @param {string[]} args.prefix
+ *
+ * @returns {Promise<{ capabilities: Set<string>, refs: Map<string, string>, symrefs: Map<string, string> }>}
+ */
+async function _listRemoteRefs({
+  http,
+  corsProxy,
+  url,
+  auth,
+  headers,
+  capabilities2,
+  prefix,
+}) {
+  const capabilities = new Set(['ofs-delta']);
+  if (`${capabilities2.fetch}`.split(' ').includes('shallow')) {
+    capabilities.add('shallow');
+    capabilities.add('deepen-since');
+    capabilities.add('deepen-not');
+    capabilities.add('deepen-relative');
+  }
+  const res = await GitRemoteHTTP.connect({
+    http,
+    corsProxy,
+    service: 'git-upload-pack',
+    url,
+    auth,
+    headers,
+    body: await writeListRefsRequest({ prefix, symrefs: true }),
+  });
+  const refs = new Map();
+  const symrefs = new Map();
+  for (const { ref, oid, target } of await parseListRefsResponse(res.body)) {
+    refs.set(ref, oid);
+    // Version 1 only announces the target of HEAD
+    if (target && ref === 'HEAD') {
+      symrefs.set(ref, target);
+      refs.set(target, oid);
+    }
+  }
+  return { capabilities, refs, symrefs }
+}
+
+function translateSSHtoHTTP(url) {
+  // handle "shorter scp-like syntax". The user is dropped: it names an ssh
+  // account and means nothing over https, which is what the old expression did
+  // for `git@` too.
+  url = url.replace(/^[^/@:]+@([^/@:]+):/, 'https://$1/');
+  // handle proper SSH URLs
+  url = url.replace(/^ssh:\/\//, 'https://');
+  return url
+}
+
+/**
  * A class for managing Git remotes and determining the appropriate remote helper for a given URL.
  */
 class GitRemoteManager {
@@ -11759,12 +11887,6 @@ function filterCapabilities(server, client) {
     return serverNames.includes(name)
   })
 }
-
-const pkg = {
-  name: 'isomorphic-git',
-  version: '0.0.0-development',
-  agent: 'git/isomorphic-git@0.0.0-development',
-};
 
 class FIFO {
   constructor() {
@@ -12015,6 +12137,7 @@ async function parseUploadPackResponse(stream) {
     // Parse the response
     forAwait(packetlines, data => {
       const line = data.toString('utf8').trim();
+      if (line === 'shallow-info') return
       if (line.startsWith('shallow')) {
         const oid = line.slice(-41).trim();
         if (oid.length !== 40) {
@@ -12061,10 +12184,20 @@ function writeUploadPackRequest({
   depth = null,
   since = null,
   exclude = [],
+  protocolVersion = 1,
 }) {
   const packstream = [];
   wants = [...new Set(wants)]; // remove duplicates
   let firstLineCapabilities = ` ${capabilities.join(' ')}`;
+  if (protocolVersion === 2) {
+    packstream.push(GitPktLine.encode('command=fetch\n'));
+    packstream.push(GitPktLine.encode(`agent=${pkg.agent}\n`));
+    packstream.push(GitPktLine.delim());
+    for (const capability of capabilities) {
+      packstream.push(GitPktLine.encode(`${capability}\n`));
+    }
+    firstLineCapabilities = '';
+  }
   for (const oid of wants) {
     packstream.push(GitPktLine.encode(`want ${oid}${firstLineCapabilities}\n`));
     firstLineCapabilities = '';
@@ -12083,11 +12216,12 @@ function writeUploadPackRequest({
   for (const oid of exclude) {
     packstream.push(GitPktLine.encode(`deepen-not ${oid}\n`));
   }
-  packstream.push(GitPktLine.flush());
+  if (protocolVersion === 1) packstream.push(GitPktLine.flush());
   for (const oid of haves) {
     packstream.push(GitPktLine.encode(`have ${oid}\n`));
   }
   packstream.push(GitPktLine.encode(`done\n`));
+  if (protocolVersion === 2) packstream.push(GitPktLine.flush());
   return packstream
 }
 
@@ -12129,6 +12263,7 @@ function writeUploadPackRequest({
  * @param {Object<string, string>} [args.headers]
  * @param {boolean} [args.prune]
  * @param {boolean} [args.pruneTags]
+ * @param {1 | 2} [args.protocolVersion = 1]
  *
  * @returns {Promise<FetchResult>}
  * @see FetchResult
@@ -12154,10 +12289,12 @@ async function _fetch({
   relative = false,
   tags = false,
   singleBranch = false,
-  headers = {},
+  headers: _headers = {},
   prune = false,
   pruneTags = false,
+  protocolVersion = 1,
 }) {
+  const headers = { ..._headers };
   const ref = _ref || (await _currentBranch({ fs, gitdir, test: true }));
   const config = await GitConfigManager.get({ fs, gitdir });
   // Figure out what remote to use.
@@ -12198,9 +12335,33 @@ async function _fetch({
     service: 'git-upload-pack',
     url,
     headers,
-    protocolVersion: 1,
+    protocolVersion,
   });
   const auth = remoteHTTP.auth; // hack to get new credentials from CredentialManager API
+  if (remoteHTTP.protocolVersion === 2) {
+    const listRefs = prefix =>
+      _listRemoteRefs({
+        http,
+        corsProxy,
+        url,
+        auth,
+        headers,
+        capabilities2: remoteHTTP.capabilities2,
+        prefix,
+      });
+    const prefix = ['HEAD', ...refpaths(remoteRef)];
+    if (!singleBranch) prefix.push('refs/heads/');
+    if (tags && !singleBranch) prefix.push('refs/tags/');
+    let list;
+    if (!prune && !pruneTags) list = await listRefs([...new Set(prefix)]);
+    // Pruning compares with all refs of the server, and the default branch of a
+    // detached HEAD can be any of them. An empty server has no HEAD at all.
+    if (!list?.symrefs.has('HEAD')) list = await listRefs([]);
+    Object.assign(remoteHTTP, list);
+  } else if (protocolVersion === 2) {
+    // The server only knows version 1, so do not ask for version 2 again
+    delete headers['Git-Protocol'];
+  }
   const remoteRefs = remoteHTTP.refs;
   // For the special case of an empty repository with no refs, return null.
   if (remoteRefs.size === 0) {
@@ -12289,6 +12450,7 @@ async function _fetch({
     depth,
     since,
     exclude,
+    protocolVersion: remoteHTTP.protocolVersion,
   });
   // CodeCommit will hang up if we don't send a Content-Length header
   // so we can't stream the body.
@@ -12548,6 +12710,7 @@ async function _init({
  * @param {string[]} args.exclude
  * @param {boolean} args.relative
  * @param {Object<string, string>} args.headers
+ * @param {1 | 2} [args.protocolVersion]
  * @param {boolean} [args.nonBlocking]
  * @param {number} [args.batchSize]
  *
@@ -12580,6 +12743,7 @@ async function _clone({
   noHooks,
   noConfig,
   headers,
+  protocolVersion,
   nonBlocking,
   batchSize = 100,
 }) {
@@ -12613,6 +12777,7 @@ async function _clone({
       relative,
       singleBranch,
       headers,
+      protocolVersion,
       tags: !noTags,
     });
     if (fetchHead === null) return
@@ -12674,6 +12839,7 @@ async function _clone({
  * @param {string[]} [args.exclude = []] - A list of branches or tags. Instructs the remote server not to send us any commits reachable from these refs.
  * @param {boolean} [args.relative = false] - Changes the meaning of `depth` to be measured from the current shallow depth rather than from the branch tip.
  * @param {Object<string, string>} [args.headers = {}] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {object} [args.cache] - a [cache](cache.md) object
  * @param {boolean} [args.nonBlocking = false] - if true, checkout will happen non-blockingly (useful for long-running operations blocking the thread in browser environments)
  * @param {number} [args.batchSize = 100] - If args.nonBlocking is true, batchSize is the number of files to process at a time avoid blocking the executing thread. The default value of 100 is a good starting point.
@@ -12718,6 +12884,7 @@ async function clone({
   noHooks = false,
   noConfig = false,
   headers = {},
+  protocolVersion = 1,
   cache = {},
   nonBlocking = false,
   batchSize = 100,
@@ -12759,6 +12926,7 @@ async function clone({
       noHooks,
       noConfig,
       headers,
+      protocolVersion,
       nonBlocking,
       batchSize,
     })
@@ -13575,6 +13743,7 @@ async function _merge({
  * @param {boolean} args.fastForward
  * @param {boolean} args.fastForwardOnly
  * @param {Object<string, string>} [args.headers]
+ * @param {1 | 2} [args.protocolVersion]
  * @param {Object} args.author
  * @param {string} args.author.name
  * @param {string} args.author.email
@@ -13612,6 +13781,7 @@ async function _pull({
   corsProxy,
   singleBranch,
   headers,
+  protocolVersion,
   author,
   committer,
   signingKey,
@@ -13644,6 +13814,7 @@ async function _pull({
       remoteRef,
       singleBranch,
       headers,
+      protocolVersion,
       prune,
       pruneTags,
     });
@@ -13701,6 +13872,7 @@ async function _pull({
  * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Overrides value in repo config.
  * @param {boolean} [args.singleBranch = false] - Instead of the default behavior of fetching all the branches, only fetch a single branch.
  * @param {Object<string, string>} [args.headers] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {object} [args.cache] - a [cache](cache.md) object
  *
  * @returns {Promise<void>} Resolves successfully when pull operation completes
@@ -13733,6 +13905,7 @@ async function fastForward({
   corsProxy,
   singleBranch,
   headers = {},
+  protocolVersion = 1,
   cache = {},
 }) {
   try {
@@ -13768,6 +13941,7 @@ async function fastForward({
       corsProxy,
       singleBranch,
       headers,
+      protocolVersion,
       author: thisWillNotBeUsed,
       committer: thisWillNotBeUsed,
     })
@@ -13817,6 +13991,7 @@ async function fastForward({
  * @param {boolean} [args.pruneTags = false] - Prune local tags that don’t exist on the remote, and force-update those tags that differ
  * @param {string} [args.corsProxy] - Optional [CORS proxy](https://www.npmjs.com/%40isomorphic-git/cors-proxy). Overrides value in repo config.
  * @param {Object<string, string>} [args.headers] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {object} [args.cache] - a [cache](cache.md) object
  *
  * @returns {Promise<FetchResult>} Resolves successfully when fetch completes
@@ -13859,6 +14034,7 @@ async function fetch({
   tags = false,
   singleBranch = false,
   headers = {},
+  protocolVersion = 1,
   prune = false,
   pruneTags = false,
   cache = {},
@@ -13892,6 +14068,7 @@ async function fetch({
       tags,
       singleBranch,
       headers,
+      protocolVersion,
       prune,
       pruneTags,
     })
@@ -15100,67 +15277,6 @@ async function listRemotes({ fs, dir, gitdir = join(dir, '.git') }) {
   }
 }
 
-/**
- * @typedef {Object} ServerRef - This object has the following schema:
- * @property {string} ref - The name of the ref
- * @property {string} oid - The SHA-1 object id the ref points to
- * @property {string} [target] - The target ref pointed to by a symbolic ref
- * @property {string} [peeled] - If the oid is the SHA-1 object id of an annotated tag, this is the SHA-1 object id that the annotated tag points to
- */
-
-async function parseListRefsResponse(stream) {
-  const read = GitPktLine.streamReader(stream);
-
-  // TODO: when we re-write everything to minimize memory usage,
-  // we could make this a generator
-  const refs = [];
-
-  let line;
-  while (true) {
-    line = await read();
-    if (line === true) break
-    if (line === null) continue
-    line = line.toString('utf8').replace(/\n$/, '');
-    const [oid, ref, ...attrs] = line.split(' ');
-    const r = { ref, oid };
-    for (const attr of attrs) {
-      const [name, value] = attr.split(':');
-      if (name === 'symref-target') {
-        r.target = value;
-      } else if (name === 'peeled') {
-        r.peeled = value;
-      }
-    }
-    refs.push(r);
-  }
-
-  return refs
-}
-
-/**
- * @param {object} args
- * @param {string} [args.prefix] - Only list refs that start with this prefix
- * @param {boolean} [args.symrefs = false] - Include symbolic ref targets
- * @param {boolean} [args.peelTags = false] - Include peeled tags values
- * @returns {Uint8Array[]}
- */
-async function writeListRefsRequest({ prefix, symrefs, peelTags }) {
-  const packstream = [];
-  // command
-  packstream.push(GitPktLine.encode('command=ls-refs\n'));
-  // capability-list
-  packstream.push(GitPktLine.encode(`agent=${pkg.agent}\n`));
-  // [command-args]
-  if (peelTags || symrefs || prefix) {
-    packstream.push(GitPktLine.delim());
-  }
-  if (peelTags) packstream.push(GitPktLine.encode('peel'));
-  if (symrefs) packstream.push(GitPktLine.encode('symrefs'));
-  if (prefix) packstream.push(GitPktLine.encode(`ref-prefix ${prefix}`));
-  packstream.push(GitPktLine.flush());
-  return packstream
-}
-
 // @ts-check
 
 /**
@@ -16128,6 +16244,7 @@ async function packObjects({
  * @param {boolean} [args.fastForward = true] -  If false, only create merge commits.
  * @param {boolean} [args.fastForwardOnly = false] - Only perform simple fast-forward merges. (Don't create merge commits.)
  * @param {Object<string, string>} [args.headers] - Additional headers to include in HTTP requests, similar to git's `extraHeader` config
+ * @param {1 | 2} [args.protocolVersion = 1] - Which version of the Git Protocol to use. With version 2, the server sends only the refs that are needed, but it takes one more request. A server without version 2 uses version 1.
  * @param {Object} [args.author] - The details about the author.
  * @param {string} [args.author.name] - Default is `user.name` config.
  * @param {string} [args.author.email] - Default is `user.email` config.
@@ -16175,6 +16292,7 @@ async function pull({
   corsProxy,
   singleBranch,
   headers = {},
+  protocolVersion = 1,
   author: _author,
   committer: _committer,
   signingKey,
@@ -16222,6 +16340,7 @@ async function pull({
       corsProxy,
       singleBranch,
       headers,
+      protocolVersion,
       author,
       committer,
       signingKey,
