@@ -821,249 +821,6 @@ class GitConfigManager {
   }
 }
 
-function basename(path) {
-  const last = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-  if (last > -1) {
-    path = path.slice(last + 1);
-  }
-  return path
-}
-
-function dirname(path) {
-  const last = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-  if (last === -1) return '.'
-  if (last === 0) return '/'
-  return path.slice(0, last)
-}
-
-/*!
- * The POSIX core below - `assertPath`, `normalizeStringPosix` and the body of
- * `normalize` - comes from path-browserify, which extracted it from Node.js.
- * Reformatted to this project's style (`const`/`let`, no semicolons); the
- * algorithm is unchanged.
- *
- * SPDX-License-Identifier: MIT
- * Copyright (c) 2013 James Halliday
- * Copyright Joyent, Inc. and other Node contributors.
- *
- * @see https://github.com/browserify/path-browserify
- *
- * The Windows handling is this project's own, added in #2302. path-browserify
- * is the POSIX part of `path` only, so `normalize` and `join` are wrapped with:
- *   - Backslashes are normalised to forward slashes before processing.
- *   - Drive-letter prefixes (e.g. "C:") are detected and preserved through
- *     normalisation, so absolute Windows paths are handled correctly.
- *   - A drive-letter argument passed to join() resets the accumulated path,
- *     matching Node behaviour and handling worktree gitdir paths properly.
- *
- * Limitation: UNC paths (e.g. \\server\share) are not supported. The leading
- *   backslashes are normalised to forward slashes and then collapsed by
- *   normalizeStringPosix, losing the UNC root. Git on Windows works with
- *   drive-letter paths, so this is not expected to be a practical issue.
- */
-
-function assertPath(path) {
-  if (typeof path !== 'string') {
-    throw new TypeError(
-      'Path must be a string. Received ' + JSON.stringify(path)
-    )
-  }
-}
-
-// Resolves . and .. elements in a path with directory names
-function normalizeStringPosix(path, allowAboveRoot) {
-  let res = '';
-  let lastSegmentLength = 0;
-  let lastSlash = -1;
-  let dots = 0;
-  let code;
-  for (let i = 0; i <= path.length; ++i) {
-    if (i < path.length) code = path.charCodeAt(i);
-    else if (code === 47 /* / */) break
-    else code = 47; /* / */
-    if (code === 47 /* / */) {
-      if (lastSlash === i - 1 || dots === 1) {
-        // NOOP
-      } else if (lastSlash !== i - 1 && dots === 2) {
-        if (
-          res.length < 2 ||
-          lastSegmentLength !== 2 ||
-          res.charCodeAt(res.length - 1) !== 46 /* . */ ||
-          res.charCodeAt(res.length - 2) !== 46 /* . */
-        ) {
-          if (res.length > 2) {
-            const lastSlashIndex = res.lastIndexOf('/');
-            if (lastSlashIndex !== res.length - 1) {
-              if (lastSlashIndex === -1) {
-                res = '';
-                lastSegmentLength = 0;
-              } else {
-                res = res.slice(0, lastSlashIndex);
-                lastSegmentLength = res.length - 1 - res.lastIndexOf('/');
-              }
-              lastSlash = i;
-              dots = 0;
-              continue
-            }
-          } else if (res.length === 2 || res.length === 1) {
-            res = '';
-            lastSegmentLength = 0;
-            lastSlash = i;
-            dots = 0;
-            continue
-          }
-        }
-        if (allowAboveRoot) {
-          if (res.length > 0) res += '/..';
-          else res = '..';
-          lastSegmentLength = 2;
-        }
-      } else {
-        if (res.length > 0) res += '/' + path.slice(lastSlash + 1, i);
-        else res = path.slice(lastSlash + 1, i);
-        lastSegmentLength = i - lastSlash - 1;
-      }
-      lastSlash = i;
-      dots = 0;
-    } else if (code === 46 /* . */ && dots !== -1) {
-      ++dots;
-    } else {
-      dots = -1;
-    }
-  }
-  return res
-}
-
-// Returns the Windows drive prefix ("C:") if present, otherwise null.
-function getWindowsDrivePrefix(path) {
-  if (path.length >= 2 && /^[a-zA-Z]:/.test(path)) {
-    return path.slice(0, 2) // e.g. "C:"
-  }
-  return null
-}
-
-function normalize(path) {
-  assertPath(path);
-
-  if (path.length === 0) return '.'
-
-  // Normalise backslashes to forward slashes before any other processing.
-  path = path.replace(/\\/g, '/');
-
-  const drivePrefix = getWindowsDrivePrefix(path);
-  // isAbsolute: Unix root ('/foo') OR Windows drive+slash ('C:/foo').
-  const isAbsolute =
-    path.charCodeAt(0) === 47 /* / */ ||
-    (drivePrefix !== null && path.charCodeAt(2) === 47); /* / */
-  const trailingSeparator = path.charCodeAt(path.length - 1) === 47; /* / */
-
-  // Strip the drive prefix before normalizing so that the core algorithm only
-  // ever sees a plain POSIX-style string.
-  let normalized = normalizeStringPosix(
-    drivePrefix ? path.slice(2) : path,
-    !isAbsolute
-  );
-
-  if (normalized.length === 0 && !isAbsolute) normalized = '.';
-  if (normalized.length > 0 && trailingSeparator) normalized += '/';
-
-  if (drivePrefix) {
-    return isAbsolute
-      ? `${drivePrefix}/${normalized}`
-      : `${drivePrefix}${normalized}`
-  }
-  return isAbsolute ? `/${normalized}` : normalized
-}
-
-function join(...args) {
-  if (args.length === 0) return '.'
-  let joined;
-  for (let i = 0; i < args.length; ++i) {
-    assertPath(args[i]);
-    // Normalise separators before processing.
-    const arg = args[i].replace(/\\/g, '/');
-    if (arg.length === 0) continue
-
-    // A Windows drive-letter path (e.g. "C:/worktrees/foo") cannot be
-    // meaningfully appended to any base, so it resets the accumulator.
-    // Unix absolute paths (leading '/') are NOT reset here - that would be
-    // path.resolve() semantics; path.join('foo', '/bar') must yield 'foo/bar'.
-    if (/^[a-zA-Z]:\//.test(arg)) {
-      joined = arg;
-    } else if (joined === undefined) {
-      joined = arg;
-    } else {
-      joined += '/' + arg;
-    }
-  }
-  if (joined === undefined) return '.'
-  return normalize(joined)
-}
-
-// I'm putting this in a Manager because I reckon it could benefit
-// from a LOT of caching.
-class GitIgnoreManager {
-  /**
-   * Determines whether a given file is ignored based on `.gitignore` rules and exclusion files.
-   *
-   * @param {Object} args
-   * @param {FSClient} args.fs - A file system implementation.
-   * @param {string} args.dir - The working directory.
-   * @param {string} [args.gitdir=join(dir, '.git')] - [required] The [git directory](dir-vs-gitdir.md) path
-   * @param {string} args.filepath - The path of the file to check.
-   * @returns {Promise<boolean>} - `true` if the file is ignored, `false` otherwise.
-   */
-  static async isIgnored({ fs, dir, gitdir = join(dir, '.git'), filepath }) {
-    // ALWAYS ignore ".git" folders.
-    if (basename(filepath) === '.git') return true
-    // '.' is not a valid gitignore entry, so '.' is never ignored
-    if (filepath === '.') return false
-    // Check and load exclusion rules from project exclude file (.git/info/exclude)
-    let excludes = '';
-    const excludesFile = join(gitdir, 'info', 'exclude');
-    if (await fs.exists(excludesFile)) {
-      excludes = await fs.read(excludesFile, 'utf8');
-    }
-    // Find all the .gitignore files that could affect this file
-    const pairs = [
-      {
-        gitignore: join(dir, '.gitignore'),
-        filepath,
-      },
-    ];
-    const pieces = filepath.split('/').filter(Boolean);
-    for (let i = 1; i < pieces.length; i++) {
-      const folder = pieces.slice(0, i).join('/');
-      const file = pieces.slice(i).join('/');
-      pairs.push({
-        gitignore: join(dir, folder, '.gitignore'),
-        filepath: file,
-      });
-    }
-    let ignoredStatus = false;
-    for (const [index, p] of pairs.entries()) {
-      const file = await fs.read(p.gitignore, 'utf8');
-      const ign = ignore();
-      // The patterns in .git/info/exclude are relative to the working directory,
-      // so only the first pair, which holds the full filepath, can use them.
-      if (index === 0) ign.add(excludes);
-      ign.add(file);
-      // If the parent directory is excluded, we are done.
-      // "It is not possible to re-include a file if a parent directory of that file is excluded. Git doesn’t list excluded directories for performance reasons, so any patterns on contained files have no effect, no matter where they are defined."
-      // source: https://git-scm.com/docs/gitignore
-      const parentdir = dirname(p.filepath);
-      if (parentdir !== '.' && ign.ignores(parentdir)) return true
-      // If the file is currently ignored, test for UNignoring.
-      if (ignoredStatus) {
-        ignoredStatus = !ign.test(p.filepath).unignored;
-      } else {
-        ignoredStatus = ign.test(p.filepath).ignored;
-      }
-    }
-    return ignoredStatus
-  }
-}
-
 class BaseError extends Error {
   constructor(message) {
     super(message);
@@ -1098,21 +855,6 @@ class BaseError extends Error {
     return true
   }
 }
-
-class UnmergedPathsError extends BaseError {
-  /**
-   * @param {Array<string>} filepaths
-   */
-  constructor(filepaths) {
-    super(
-      `Modifying the index is not possible because you have unmerged files: ${filepaths.toString}. Fix them up in the work tree, and then use 'git add/rm as appropriate to mark resolution and make a commit.`
-    );
-    this.code = this.name = UnmergedPathsError.code;
-    this.data = { filepaths };
-  }
-}
-/** @type {'UnmergedPathsError'} */
-UnmergedPathsError.code = 'UnmergedPathsError';
 
 class InternalError extends BaseError {
   /**
@@ -1881,6 +1623,373 @@ class GitIndex {
     return Buffer.concat([main, Buffer.from(sum, 'hex')])
   }
 }
+
+function basename(path) {
+  const last = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  if (last > -1) {
+    path = path.slice(last + 1);
+  }
+  return path
+}
+
+function dirname(path) {
+  const last = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  if (last === -1) return '.'
+  if (last === 0) return '/'
+  return path.slice(0, last)
+}
+
+/*!
+ * The POSIX core below - `assertPath`, `normalizeStringPosix` and the body of
+ * `normalize` - comes from path-browserify, which extracted it from Node.js.
+ * Reformatted to this project's style (`const`/`let`, no semicolons); the
+ * algorithm is unchanged.
+ *
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2013 James Halliday
+ * Copyright Joyent, Inc. and other Node contributors.
+ *
+ * @see https://github.com/browserify/path-browserify
+ *
+ * The Windows handling is this project's own, added in #2302. path-browserify
+ * is the POSIX part of `path` only, so `normalize` and `join` are wrapped with:
+ *   - Backslashes are normalised to forward slashes before processing.
+ *   - Drive-letter prefixes (e.g. "C:") are detected and preserved through
+ *     normalisation, so absolute Windows paths are handled correctly.
+ *   - A drive-letter argument passed to join() resets the accumulated path,
+ *     matching Node behaviour and handling worktree gitdir paths properly.
+ *
+ * Limitation: UNC paths (e.g. \\server\share) are not supported. The leading
+ *   backslashes are normalised to forward slashes and then collapsed by
+ *   normalizeStringPosix, losing the UNC root. Git on Windows works with
+ *   drive-letter paths, so this is not expected to be a practical issue.
+ */
+
+function assertPath(path) {
+  if (typeof path !== 'string') {
+    throw new TypeError(
+      'Path must be a string. Received ' + JSON.stringify(path)
+    )
+  }
+}
+
+// Resolves . and .. elements in a path with directory names
+function normalizeStringPosix(path, allowAboveRoot) {
+  let res = '';
+  let lastSegmentLength = 0;
+  let lastSlash = -1;
+  let dots = 0;
+  let code;
+  for (let i = 0; i <= path.length; ++i) {
+    if (i < path.length) code = path.charCodeAt(i);
+    else if (code === 47 /* / */) break
+    else code = 47; /* / */
+    if (code === 47 /* / */) {
+      if (lastSlash === i - 1 || dots === 1) {
+        // NOOP
+      } else if (lastSlash !== i - 1 && dots === 2) {
+        if (
+          res.length < 2 ||
+          lastSegmentLength !== 2 ||
+          res.charCodeAt(res.length - 1) !== 46 /* . */ ||
+          res.charCodeAt(res.length - 2) !== 46 /* . */
+        ) {
+          if (res.length > 2) {
+            const lastSlashIndex = res.lastIndexOf('/');
+            if (lastSlashIndex !== res.length - 1) {
+              if (lastSlashIndex === -1) {
+                res = '';
+                lastSegmentLength = 0;
+              } else {
+                res = res.slice(0, lastSlashIndex);
+                lastSegmentLength = res.length - 1 - res.lastIndexOf('/');
+              }
+              lastSlash = i;
+              dots = 0;
+              continue
+            }
+          } else if (res.length === 2 || res.length === 1) {
+            res = '';
+            lastSegmentLength = 0;
+            lastSlash = i;
+            dots = 0;
+            continue
+          }
+        }
+        if (allowAboveRoot) {
+          if (res.length > 0) res += '/..';
+          else res = '..';
+          lastSegmentLength = 2;
+        }
+      } else {
+        if (res.length > 0) res += '/' + path.slice(lastSlash + 1, i);
+        else res = path.slice(lastSlash + 1, i);
+        lastSegmentLength = i - lastSlash - 1;
+      }
+      lastSlash = i;
+      dots = 0;
+    } else if (code === 46 /* . */ && dots !== -1) {
+      ++dots;
+    } else {
+      dots = -1;
+    }
+  }
+  return res
+}
+
+// Returns the Windows drive prefix ("C:") if present, otherwise null.
+function getWindowsDrivePrefix(path) {
+  if (path.length >= 2 && /^[a-zA-Z]:/.test(path)) {
+    return path.slice(0, 2) // e.g. "C:"
+  }
+  return null
+}
+
+function normalize(path) {
+  assertPath(path);
+
+  if (path.length === 0) return '.'
+
+  // Normalise backslashes to forward slashes before any other processing.
+  path = path.replace(/\\/g, '/');
+
+  const drivePrefix = getWindowsDrivePrefix(path);
+  // isAbsolute: Unix root ('/foo') OR Windows drive+slash ('C:/foo').
+  const isAbsolute =
+    path.charCodeAt(0) === 47 /* / */ ||
+    (drivePrefix !== null && path.charCodeAt(2) === 47); /* / */
+  const trailingSeparator = path.charCodeAt(path.length - 1) === 47; /* / */
+
+  // Strip the drive prefix before normalizing so that the core algorithm only
+  // ever sees a plain POSIX-style string.
+  let normalized = normalizeStringPosix(
+    drivePrefix ? path.slice(2) : path,
+    !isAbsolute
+  );
+
+  if (normalized.length === 0 && !isAbsolute) normalized = '.';
+  if (normalized.length > 0 && trailingSeparator) normalized += '/';
+
+  if (drivePrefix) {
+    return isAbsolute
+      ? `${drivePrefix}/${normalized}`
+      : `${drivePrefix}${normalized}`
+  }
+  return isAbsolute ? `/${normalized}` : normalized
+}
+
+function join(...args) {
+  if (args.length === 0) return '.'
+  let joined;
+  for (let i = 0; i < args.length; ++i) {
+    assertPath(args[i]);
+    // Normalise separators before processing.
+    const arg = args[i].replace(/\\/g, '/');
+    if (arg.length === 0) continue
+
+    // A Windows drive-letter path (e.g. "C:/worktrees/foo") cannot be
+    // meaningfully appended to any base, so it resets the accumulator.
+    // Unix absolute paths (leading '/') are NOT reset here - that would be
+    // path.resolve() semantics; path.join('foo', '/bar') must yield 'foo/bar'.
+    if (/^[a-zA-Z]:\//.test(arg)) {
+      joined = arg;
+    } else if (joined === undefined) {
+      joined = arg;
+    } else {
+      joined += '/' + arg;
+    }
+  }
+  if (joined === undefined) return '.'
+  return normalize(joined)
+}
+
+// git skips a rule file of this size or more.
+const MAX_RULE_FILE_BYTES = 100 * 1024 * 1024;
+
+// Whether a rule file is one git skips, or has a rule that the `ignore`
+// package may match differently from git. Trusted rules are printable ASCII,
+// with no negation (`!`), character class (`[`), backslash escape, or `**`
+// other than a leading `**/`. Comment lines are skipped.
+function hasUntrustedRule(rules) {
+  if (!rules) return false
+  // Count the bytes only when there may be enough of them: one UTF-16 unit
+  // is at most 3 bytes in UTF-8.
+  if (
+    rules.length * 3 >= MAX_RULE_FILE_BYTES &&
+    new TextEncoder().encode(rules).length >= MAX_RULE_FILE_BYTES
+  ) {
+    return true
+  }
+  return rules
+    .split(/\r?\n/)
+    .some(
+      line =>
+        !line.startsWith('#') &&
+        (/[^\x20-\x7e]|[![\\]/.test(line) ||
+          line.replace(/^\*\*\//, '').includes('**'))
+    )
+}
+
+const IndexPaths = Symbol('IndexPaths');
+
+// The paths strict mode needs from the index: every path in lower case, and
+// the paths marked skip-worktree. Read once per `cache`.
+function readIndexPaths(fs, gitdir, cache) {
+  if (!cache[IndexPaths]) {
+    cache[IndexPaths] = (async () => {
+      const paths = { lowerCase: new Set(), skipWorktree: new Set() };
+      const buffer = await fs.read(join(gitdir, 'index'));
+      if (buffer === null) return paths
+      for (const entry of (await GitIndex.from(buffer)).entries) {
+        paths.lowerCase.add(entry.path.toLowerCase());
+        if (entry.flags && entry.flags.skipWorktree) {
+          paths.skipWorktree.add(entry.path);
+        }
+      }
+      return paths
+    })();
+  }
+  return cache[IndexPaths]
+}
+
+// I'm putting this in a Manager because I reckon it could benefit
+// from a LOT of caching.
+class GitIgnoreManager {
+  /**
+   * Determines whether a given file is ignored based on `.gitignore` rules and exclusion files.
+   *
+   * @param {Object} args
+   * @param {FSClient} args.fs - A file system implementation.
+   * @param {string} args.dir - The working directory.
+   * @param {string} [args.gitdir=join(dir, '.git')] - [required] The [git directory](dir-vs-gitdir.md) path
+   * @param {string} args.filepath - The path of the file to check.
+   * @param {boolean} [args.strict = false] - For callers that may delete an ignored file (like checkout overwriting an untracked file in its way): answer `true` only when the rules are of a kind matched like git, so git ignores the file too. The answer is `false` unless the path is printable ASCII without `\` and without an empty or dots-only name, every rule file that applies can be read, is not a symbolic link (for a `.gitignore`) and is under 100 MiB (git skips larger ones), no `.gitignore` missing from the working tree is marked skip-worktree in the index (git reads those from the index), no index entry has the same path ignoring case (on a case-insensitive file system it is the same, tracked file), every rule that applies (in the `.gitignore` files and `.git/info/exclude`) is printable ASCII without `!`, `[`, `\`, or `**` (except a `**` and slash that start the rule), and the file is ignored both with and without regard to case (so `core.ignorecase`, from any config file, cannot change the answer). Rules from `core.excludesFile` are not read; git gives them the lowest priority, so they cannot un-ignore a file.
+   * @param {Object} [args.cache = {}] - Strict mode only: an object shared by calls made while the index does not change, so that it is read once.
+   * @returns {Promise<boolean>} - `true` if the file is ignored, `false` otherwise.
+   */
+  static async isIgnored({
+    fs,
+    dir,
+    gitdir = join(dir, '.git'),
+    filepath,
+    strict = false,
+    cache = {},
+  }) {
+    // ALWAYS ignore ".git" folders (but never delete one in strict mode).
+    if (basename(filepath) === '.git') return !strict
+    // '.' is not a valid gitignore entry, so '.' is never ignored
+    if (filepath === '.') return false
+    if (strict) {
+      // `?` and case folding work on UTF-16 units here but on bytes in git,
+      // `dirname` splits at a `\` that git reads as a plain character, and
+      // the `ignore` package throws on an empty or dots-only name like `...`.
+      if (/[^\x20-\x7e]|\\|(^|\/)\.*(\/|$)/.test(filepath)) return false
+    }
+    // Check and load exclusion rules from project exclude file (.git/info/exclude)
+    let excludes = '';
+    const excludesFile = join(gitdir, 'info', 'exclude');
+    try {
+      if (await fs.exists(excludesFile)) {
+        excludes = await fs.read(excludesFile, 'utf8');
+      }
+    } catch (err) {
+      // In strict mode, rules that can't be read can't be trusted.
+      if (strict) return false
+      throw err
+    }
+    // Find all the .gitignore files that could affect this file
+    const pairs = [
+      {
+        gitignore: join(dir, '.gitignore'),
+        filepath,
+      },
+    ];
+    const pieces = filepath.split('/').filter(Boolean);
+    for (let i = 1; i < pieces.length; i++) {
+      const folder = pieces.slice(0, i).join('/');
+      const file = pieces.slice(i).join('/');
+      pairs.push({
+        gitignore: join(dir, folder, '.gitignore'),
+        filepath: file,
+      });
+    }
+    // In strict mode, check every rule file before trusting any of them.
+    const files = [];
+    if (strict) {
+      if (hasUntrustedRule(excludes)) return false
+      const missing = [];
+      for (const [index, p] of pairs.entries()) {
+        let file;
+        try {
+          // git does not read a .gitignore that is a symbolic link.
+          const stats = await fs.lstat(p.gitignore);
+          if (stats && stats.isSymbolicLink()) return false
+          file = await fs.read(p.gitignore, 'utf8');
+        } catch (err) {
+          return false
+        }
+        if (hasUntrustedRule(file)) return false
+        if (file === null) {
+          missing.push(join(...pieces.slice(0, index), '.gitignore'));
+        }
+        files.push(file);
+      }
+      let paths;
+      try {
+        paths = await readIndexPaths(fs, gitdir, cache);
+      } catch (err) {
+        return false
+      }
+      // On a case-insensitive file system, a tracked path that differs only
+      // in case names this same file, so it is not untracked.
+      if (paths.lowerCase.has(filepath.toLowerCase())) return false
+      // git reads a missing .gitignore from the index when it is marked
+      // skip-worktree, as in a sparse checkout.
+      if (missing.some(gitignore => paths.skipWorktree.has(gitignore))) {
+        return false
+      }
+    }
+    let ignoredStatus = false;
+    for (const [index, p] of pairs.entries()) {
+      const file = strict ? files[index] : await fs.read(p.gitignore, 'utf8');
+      // Strict mode matches case-sensitively. Its rules have no negation, so
+      // a file ignored this way is also ignored without regard to case: the
+      // answer is the same whatever core.ignorecase is, in any config file.
+      const ign = ignore({ ignorecase: !strict });
+      // The patterns in .git/info/exclude are relative to the working directory,
+      // so only the first pair, which holds the full filepath, can use them.
+      if (index === 0) ign.add(excludes);
+      ign.add(file);
+      // If the parent directory is excluded, we are done.
+      // "It is not possible to re-include a file if a parent directory of that file is excluded. Git doesn’t list excluded directories for performance reasons, so any patterns on contained files have no effect, no matter where they are defined."
+      // source: https://git-scm.com/docs/gitignore
+      const parentdir = dirname(p.filepath);
+      if (parentdir !== '.' && ign.ignores(parentdir)) return true
+      // If the file is currently ignored, test for UNignoring.
+      if (ignoredStatus) {
+        ignoredStatus = !ign.test(p.filepath).unignored;
+      } else {
+        ignoredStatus = ign.test(p.filepath).ignored;
+      }
+    }
+    return ignoredStatus
+  }
+}
+
+class UnmergedPathsError extends BaseError {
+  /**
+   * @param {Array<string>} filepaths
+   */
+  constructor(filepaths) {
+    super(
+      `Modifying the index is not possible because you have unmerged files: ${filepaths.toString}. Fix them up in the work tree, and then use 'git add/rm as appropriate to mark resolution and make a commit.`
+    );
+    this.code = this.name = UnmergedPathsError.code;
+    this.data = { filepaths };
+  }
+}
+/** @type {'UnmergedPathsError'} */
+UnmergedPathsError.code = 'UnmergedPathsError';
 
 function compareStats(entry, stats, filemode = true, trustino = true) {
   // Comparison based on the description in Paragraph 4 of

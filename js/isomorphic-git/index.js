@@ -6439,7 +6439,7 @@ function isPromiseFs(fs) {
 
 // List of commands all filesystems are expected to provide. `rm` is not
 // included since it may not exist and must be handled as a special case
-// Likewise with `cp`.
+// Likewise with `cp` and `rename`.
 const commands = [
   'readFile',
   'writeFile',
@@ -6464,14 +6464,16 @@ function bindFs(target, fs) {
     }
   }
 
-  // Handle the special cases of `rm` and `cp`
+  // Handle the special cases of `rm`, `cp` and `rename`
   if (isPromiseFs(fs)) {
     if (fs.cp) target._cp = fs.cp.bind(fs);
+    if (fs.rename) target._rename = fs.rename.bind(fs);
     if (fs.rm) target._rm = fs.rm.bind(fs);
     else if (fs.rmdir.length > 1) target._rm = fs.rmdir.bind(fs);
     else target._rm = rmRecursive.bind(null, target);
   } else {
     if (fs.cp) target._cp = pify(fs.cp.bind(fs));
+    if (fs.rename) target._rename = pify(fs.rename.bind(fs));
     if (fs.rm) target._rm = pify(fs.rm.bind(fs));
     else if (fs.rmdir.length > 2) target._rm = pify(fs.rmdir.bind(fs));
     else target._rm = rmRecursive.bind(null, target);
@@ -6610,6 +6612,23 @@ class FileSystem {
   }
 
   /**
+   * Rename a file. Not for symlinks: LightningFS would rename their target.
+   *
+   * @param {string} from - The current path of the file.
+   * @param {string} to - The new path of the file.
+   * @returns {Promise<boolean>} - `false` if the file system could not do it.
+   */
+  async rename(from, to) {
+    if (!this._rename) return false
+    try {
+      await this._rename(from, to);
+      return true
+    } catch (err) {
+      return false
+    }
+  }
+
+  /**
    * Delete a directory without throwing an error if it is already deleted.
    *
    * @param {string} filepath - The path to the directory.
@@ -6721,7 +6740,17 @@ class FileSystem {
    * @returns {Promise<void>}
    */
   async writelink(filename, buffer) {
-    return this._symlink(buffer.toString('utf8'), filename)
+    const target = buffer.toString('utf8');
+    if (!Buffer.from(target).equals(buffer)) {
+      try {
+        // A string would change a target that is not UTF-8.
+        return await this._symlink(buffer, filename)
+      } catch (err) {
+        // Some file systems, like LightningFS, only take a string.
+        if (err.name !== 'TypeError') throw err
+      }
+    }
+    return this._symlink(target, filename)
   }
 }
 
@@ -7013,6 +7042,55 @@ async function abortMerge({
   }
 }
 
+// git skips a rule file of this size or more.
+const MAX_RULE_FILE_BYTES = 100 * 1024 * 1024;
+
+// Whether a rule file is one git skips, or has a rule that the `ignore`
+// package may match differently from git. Trusted rules are printable ASCII,
+// with no negation (`!`), character class (`[`), backslash escape, or `**`
+// other than a leading `**/`. Comment lines are skipped.
+function hasUntrustedRule(rules) {
+  if (!rules) return false
+  // Count the bytes only when there may be enough of them: one UTF-16 unit
+  // is at most 3 bytes in UTF-8.
+  if (
+    rules.length * 3 >= MAX_RULE_FILE_BYTES &&
+    new TextEncoder().encode(rules).length >= MAX_RULE_FILE_BYTES
+  ) {
+    return true
+  }
+  return rules
+    .split(/\r?\n/)
+    .some(
+      line =>
+        !line.startsWith('#') &&
+        (/[^\x20-\x7e]|[![\\]/.test(line) ||
+          line.replace(/^\*\*\//, '').includes('**'))
+    )
+}
+
+const IndexPaths = Symbol('IndexPaths');
+
+// The paths strict mode needs from the index: every path in lower case, and
+// the paths marked skip-worktree. Read once per `cache`.
+function readIndexPaths(fs, gitdir, cache) {
+  if (!cache[IndexPaths]) {
+    cache[IndexPaths] = (async () => {
+      const paths = { lowerCase: new Set(), skipWorktree: new Set() };
+      const buffer = await fs.read(join(gitdir, 'index'));
+      if (buffer === null) return paths
+      for (const entry of (await GitIndex.from(buffer)).entries) {
+        paths.lowerCase.add(entry.path.toLowerCase());
+        if (entry.flags && entry.flags.skipWorktree) {
+          paths.skipWorktree.add(entry.path);
+        }
+      }
+      return paths
+    })();
+  }
+  return cache[IndexPaths]
+}
+
 // I'm putting this in a Manager because I reckon it could benefit
 // from a LOT of caching.
 class GitIgnoreManager {
@@ -7024,18 +7102,39 @@ class GitIgnoreManager {
    * @param {string} args.dir - The working directory.
    * @param {string} [args.gitdir=join(dir, '.git')] - [required] The [git directory](dir-vs-gitdir.md) path
    * @param {string} args.filepath - The path of the file to check.
+   * @param {boolean} [args.strict = false] - For callers that may delete an ignored file (like checkout overwriting an untracked file in its way): answer `true` only when the rules are of a kind matched like git, so git ignores the file too. The answer is `false` unless the path is printable ASCII without `\` and without an empty or dots-only name, every rule file that applies can be read, is not a symbolic link (for a `.gitignore`) and is under 100 MiB (git skips larger ones), no `.gitignore` missing from the working tree is marked skip-worktree in the index (git reads those from the index), no index entry has the same path ignoring case (on a case-insensitive file system it is the same, tracked file), every rule that applies (in the `.gitignore` files and `.git/info/exclude`) is printable ASCII without `!`, `[`, `\`, or `**` (except a `**` and slash that start the rule), and the file is ignored both with and without regard to case (so `core.ignorecase`, from any config file, cannot change the answer). Rules from `core.excludesFile` are not read; git gives them the lowest priority, so they cannot un-ignore a file.
+   * @param {Object} [args.cache = {}] - Strict mode only: an object shared by calls made while the index does not change, so that it is read once.
    * @returns {Promise<boolean>} - `true` if the file is ignored, `false` otherwise.
    */
-  static async isIgnored({ fs, dir, gitdir = join(dir, '.git'), filepath }) {
-    // ALWAYS ignore ".git" folders.
-    if (basename(filepath) === '.git') return true
+  static async isIgnored({
+    fs,
+    dir,
+    gitdir = join(dir, '.git'),
+    filepath,
+    strict = false,
+    cache = {},
+  }) {
+    // ALWAYS ignore ".git" folders (but never delete one in strict mode).
+    if (basename(filepath) === '.git') return !strict
     // '.' is not a valid gitignore entry, so '.' is never ignored
     if (filepath === '.') return false
+    if (strict) {
+      // `?` and case folding work on UTF-16 units here but on bytes in git,
+      // `dirname` splits at a `\` that git reads as a plain character, and
+      // the `ignore` package throws on an empty or dots-only name like `...`.
+      if (/[^\x20-\x7e]|\\|(^|\/)\.*(\/|$)/.test(filepath)) return false
+    }
     // Check and load exclusion rules from project exclude file (.git/info/exclude)
     let excludes = '';
     const excludesFile = join(gitdir, 'info', 'exclude');
-    if (await fs.exists(excludesFile)) {
-      excludes = await fs.read(excludesFile, 'utf8');
+    try {
+      if (await fs.exists(excludesFile)) {
+        excludes = await fs.read(excludesFile, 'utf8');
+      }
+    } catch (err) {
+      // In strict mode, rules that can't be read can't be trusted.
+      if (strict) return false
+      throw err
     }
     // Find all the .gitignore files that could affect this file
     const pairs = [
@@ -7053,10 +7152,49 @@ class GitIgnoreManager {
         filepath: file,
       });
     }
+    // In strict mode, check every rule file before trusting any of them.
+    const files = [];
+    if (strict) {
+      if (hasUntrustedRule(excludes)) return false
+      const missing = [];
+      for (const [index, p] of pairs.entries()) {
+        let file;
+        try {
+          // git does not read a .gitignore that is a symbolic link.
+          const stats = await fs.lstat(p.gitignore);
+          if (stats && stats.isSymbolicLink()) return false
+          file = await fs.read(p.gitignore, 'utf8');
+        } catch (err) {
+          return false
+        }
+        if (hasUntrustedRule(file)) return false
+        if (file === null) {
+          missing.push(join(...pieces.slice(0, index), '.gitignore'));
+        }
+        files.push(file);
+      }
+      let paths;
+      try {
+        paths = await readIndexPaths(fs, gitdir, cache);
+      } catch (err) {
+        return false
+      }
+      // On a case-insensitive file system, a tracked path that differs only
+      // in case names this same file, so it is not untracked.
+      if (paths.lowerCase.has(filepath.toLowerCase())) return false
+      // git reads a missing .gitignore from the index when it is marked
+      // skip-worktree, as in a sparse checkout.
+      if (missing.some(gitignore => paths.skipWorktree.has(gitignore))) {
+        return false
+      }
+    }
     let ignoredStatus = false;
     for (const [index, p] of pairs.entries()) {
-      const file = await fs.read(p.gitignore, 'utf8');
-      const ign = ignore();
+      const file = strict ? files[index] : await fs.read(p.gitignore, 'utf8');
+      // Strict mode matches case-sensitively. Its rules have no negation, so
+      // a file ignored this way is also ignored without regard to case: the
+      // answer is the same whatever core.ignorecase is, in any config file.
+      const ign = ignore({ ignorecase: !strict });
       // The patterns in .git/info/exclude are relative to the working directory,
       // so only the first pair, which holds the full filepath, can use them.
       if (index === 0) ign.add(excludes);
@@ -9311,31 +9449,12 @@ async function _checkout({
                         gitdir,
                         oid,
                       });
-                      if (chmod) {
-                        // Note: the mode option of fs.write only works when creating files,
-                        // not updating them. Since the `fs` plugin doesn't expose `chmod` this
-                        // is our only option.
-                        await fs.rm(filepath);
-                      }
-                      if (mode !== 0o120000) {
-                        await removeSymlinkAt(fs, filepath);
-                      }
-                      if (mode === 0o100644) {
-                        // regular file
-                        await fs.write(filepath, object);
-                      } else if (mode === 0o100755) {
-                        // executable file
-                        await fs.write(filepath, object, { mode: 0o777 });
-                      } else if (mode === 0o120000) {
-                        // symlink
-                        await fs.writelink(filepath, object);
-                      } else {
-                        throw new InternalError(
-                          `Invalid mode 0o${mode.toString(
-                            8
-                          )} detected in blob ${oid}`
-                        )
-                      }
+                      await writeEntry(fs, filepath, object, {
+                        method,
+                        oid,
+                        mode,
+                        chmod,
+                      });
                     }
 
                     const stats = await fs.lstat(filepath);
@@ -9426,6 +9545,10 @@ async function analyze({
 }) {
   let count = 0;
   let filemode;
+  // Shared by the ignore checks, which read the index at most once.
+  const ignoreCache = {};
+  // Shared by the checks for a file in HEAD, which read each tree once.
+  const headTrees = new Map();
   const getFilemode = async () => {
     if (filemode === undefined) {
       const config = await GitConfigManager.get({ fs, gitdir });
@@ -9515,15 +9638,39 @@ async function analyze({
               return ['conflict', fullpath]
             }
             case 'blob-blob': {
+              // Like git, an untracked file that .gitignore ignores may be
+              // overwritten. Only checked when it would otherwise conflict,
+              // and strictly: the answer is "ignored" only if git agrees.
+              // A file in HEAD was only removed from the index (`git rm
+              // --cached`), so git still protects it.
+              const overwrite = async () =>
+                force ||
+                ((await GitIgnoreManager.isIgnored({
+                  fs,
+                  dir,
+                  gitdir,
+                  filepath: fullpath,
+                  strict: true,
+                  cache: ignoreCache,
+                })) &&
+                  !(await mayBeInHead({
+                    fs,
+                    cache,
+                    gitdir,
+                    filepath: fullpath,
+                    trees: headTrees,
+                  })));
               // Is the incoming file different?
               if ((await commit.oid()) !== (await workdir.oid())) {
-                if (force) {
+                if (await overwrite()) {
                   return [
                     'update',
                     fullpath,
                     await commit.oid(),
                     await commit.mode(),
-                    (await commit.mode()) !== (await workdir.mode()),
+                    // Replace the file, like git. Writing to it would also
+                    // change any other file that is a hard link to it.
+                    true,
                   ]
                 } else {
                   return ['conflict', fullpath]
@@ -9531,7 +9678,7 @@ async function analyze({
               } else {
                 // Is the incoming file a different mode?
                 if ((await commit.mode()) !== (await workdir.mode())) {
-                  if (force) {
+                  if (await overwrite()) {
                     return [
                       'update',
                       fullpath,
@@ -9841,26 +9988,7 @@ async function updateWorkingDir(
   if (method !== 'create-index' && method !== 'mkdir-index') {
     await assertNoSymlinkInLeadingPath(fs, dir, fullpath);
     const { object } = await _readObject({ fs, cache, gitdir, oid });
-    if (chmod) {
-      await fs.rm(filepath);
-    }
-    if (mode !== 0o120000) {
-      await removeSymlinkAt(fs, filepath);
-    }
-    if (mode === 0o100644) {
-      // regular file
-      await fs.write(filepath, object);
-    } else if (mode === 0o100755) {
-      // executable file
-      await fs.write(filepath, object, { mode: 0o777 });
-    } else if (mode === 0o120000) {
-      // symlink
-      await fs.writelink(filepath, object);
-    } else {
-      throw new InternalError(
-        `Invalid mode 0o${mode.toString(8)} detected in blob ${oid}`
-      )
-    }
+    await writeEntry(fs, filepath, object, { method, oid, mode, chmod });
   }
   const stats = await fs.lstat(filepath);
   if (mode === 0o100755) {
@@ -9877,13 +10005,104 @@ async function updateWorkingDir(
 }
 
 /**
- * On a case-insensitive filesystem a tracked symlink whose name differs only in
- * case (`X` for `x`) can already sit at the destination of a file. Remove it, so
- * the file is written in its place instead of through it.
+ * Write a blob to the working tree. An old entry that must not be written to or
+ * through is moved out of the way first, and put back if the write fails.
  */
-async function removeSymlinkAt(fs, filepath) {
+async function writeEntry(fs, filepath, object, { method, oid, mode, chmod }) {
+  const write = async () => {
+    if (mode === 0o100644) {
+      // regular file
+      await fs.write(filepath, object);
+    } else if (mode === 0o100755) {
+      // executable file
+      await fs.write(filepath, object, { mode: 0o777 });
+    } else if (mode === 0o120000) {
+      // symlink
+      await fs.writelink(filepath, object);
+    } else {
+      throw new InternalError(
+        `Invalid mode 0o${mode.toString(8)} detected in blob ${oid}`
+      )
+    }
+  };
   const stats = await fs.lstat(filepath);
-  if (stats && stats.isSymbolicLink()) await fs.rm(filepath);
+  if (!stats) return write()
+
+  let restore;
+  let backup;
+  if (stats.isSymbolicLink()) {
+    // On a case-insensitive filesystem a tracked symlink whose name differs only
+    // in case (`X` for `x`) can already sit at the destination of a file. Replace
+    // it, so the file is written in its place instead of through it. A new
+    // symlink only replaces one that the checkout updates.
+    if (mode === 0o120000 && method !== 'update') return write()
+    const target = await fs.readlink(filepath);
+    restore = () => fs.writelink(filepath, target);
+    await fs.rm(filepath);
+  } else {
+    // Note: the mode option of fs.write only works when creating files, not
+    // updating them. Since the `fs` plugin may not expose `chmod`, replacing the
+    // file is our only option.
+    if (!chmod) return write()
+    const random = Math.random().toString(36).slice(2);
+    backup = `${dirname(filepath)}/.isomorphic-git-${random}`;
+    if (await fs.rename(filepath, backup)) {
+      restore = () => fs.rename(backup, filepath);
+    } else {
+      backup = undefined;
+      const content = await fs.read(filepath);
+      restore = () => fs.write(filepath, content, { mode: stats.mode & 0o777 });
+      await fs.rm(filepath);
+    }
+  }
+  try {
+    await write();
+    if (backup) await fs.rm(backup);
+  } catch (err) {
+    try {
+      // The failed write may have left a part of the new file.
+      await fs.rm(filepath);
+      await restore();
+    } catch (_) {
+      // Report why the write failed, not this.
+    }
+    throw err
+  }
+}
+
+/**
+ * Whether HEAD has something at `filepath`, or a file where one of its folders
+ * would be. Case is ignored: on a case-insensitive filesystem a name in another
+ * case is the same file. Also true when HEAD cannot tell: it has no commit yet
+ * (as in a clone), or one of its objects is missing. `trees` keeps what was
+ * read, so calls that share it read each tree once.
+ */
+async function mayBeInHead({ fs, cache, gitdir, filepath, trees }) {
+  const readTree = oid => {
+    if (!trees.has(oid)) {
+      trees.set(oid, resolveTree({ fs, cache, gitdir, oid }));
+    }
+    return trees.get(oid)
+  };
+  try {
+    if (!trees.has('HEAD')) {
+      trees.set('HEAD', GitRefManager.resolve({ fs, gitdir, ref: 'HEAD' }));
+    }
+    // More than one when folders differ only in case.
+    let oids = [await trees.get('HEAD')];
+    for (const name of filepath.toLowerCase().split('/')) {
+      const entries = (await Promise.all(oids.map(readTree)))
+        .flatMap(({ tree }) => tree.entries())
+        .filter(({ path }) => path.toLowerCase() === name);
+      if (entries.length === 0) return false
+      if (entries.some(({ type }) => type !== 'tree')) return true
+      // Without duplicates, which could double at every level.
+      oids = [...new Set(entries.map(({ oid }) => oid))];
+    }
+    return true
+  } catch (err) {
+    return true
+  }
 }
 
 async function batchAllSettled(

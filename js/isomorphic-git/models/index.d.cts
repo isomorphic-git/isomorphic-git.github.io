@@ -53,6 +53,14 @@ export class FileSystem {
      */
     rm(filepath: string): Promise<void>;
     /**
+     * Rename a file. Not for symlinks: LightningFS would rename their target.
+     *
+     * @param {string} from - The current path of the file.
+     * @param {string} to - The new path of the file.
+     * @returns {Promise<boolean>} - `false` if the file system could not do it.
+     */
+    rename(from: string, to: string): Promise<boolean>;
+    /**
      * Delete a directory without throwing an error if it is already deleted.
      *
      * @param {string} filepath - The path to the directory.
