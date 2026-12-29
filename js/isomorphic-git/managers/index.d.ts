@@ -517,6 +517,7 @@ export class GitRefManager {
      * @param {string} [args.gitdir=join(dir, '.git')] - [required] The [git directory](dir-vs-gitdir.md) path
      * @param {string} args.remote - The name of the remote.
      * @param {Map<string, string>} args.refs - A map of refs to their object IDs.
+     * @param {Map<string, string>} [args.serverRefs = refs] - All the refs that the remote has, if `refs` is only some of them. `prune` and `pruneTags` compare with these.
      * @param {Map<string, string>} args.symrefs - A map of symbolic refs.
      * @param {boolean} args.tags - Whether to fetch tags.
      * @param {string[]} [args.refspecs = undefined] - The refspecs to use.
@@ -524,11 +525,12 @@ export class GitRefManager {
      * @param {boolean} [args.pruneTags = false] - Whether to prune tags.
      * @returns {Promise<Object>} - An object containing pruned refs.
      */
-    static updateRemoteRefs({ fs, gitdir, remote, refs, symrefs, tags, refspecs, prune, pruneTags, }: {
+    static updateRemoteRefs({ fs, gitdir, remote, refs, serverRefs, symrefs, tags, refspecs, prune, pruneTags, }: {
         fs: FSClient;
         gitdir?: string | undefined;
         remote: string;
         refs: Map<string, string>;
+        serverRefs?: any;
         symrefs: Map<string, string>;
         tags: boolean;
         refspecs?: string[] | undefined;

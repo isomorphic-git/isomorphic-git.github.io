@@ -2459,6 +2459,7 @@ class GitRefManager {
    * @param {string} [args.gitdir=join(dir, '.git')] - [required] The [git directory](dir-vs-gitdir.md) path
    * @param {string} args.remote - The name of the remote.
    * @param {Map<string, string>} args.refs - A map of refs to their object IDs.
+   * @param {Map<string, string>} [args.serverRefs = refs] - All the refs that the remote has, if `refs` is only some of them. `prune` and `pruneTags` compare with these.
    * @param {Map<string, string>} args.symrefs - A map of symbolic refs.
    * @param {boolean} args.tags - Whether to fetch tags.
    * @param {string[]} [args.refspecs = undefined] - The refspecs to use.
@@ -2471,6 +2472,7 @@ class GitRefManager {
     gitdir,
     remote,
     refs,
+    serverRefs = refs,
     symrefs,
     tags,
     refspecs = undefined,
@@ -2497,7 +2499,9 @@ class GitRefManager {
     // Work out every destination this call will write, before touching the
     // repository. Translating is pure, so it can happen up here; the writes
     // themselves stay at the end of the function.
-    const refTranslations = refspec.translate([...refs.keys()]);
+    const refTranslations = refspec.translate(
+      [...refs.keys()].filter(serverRef => !serverRef.endsWith('^{}'))
+    );
     const symrefTranslations = [];
     for (const [serverRef, translatedRef] of refspec.translate([
       ...symrefs.keys(),
@@ -2537,23 +2541,33 @@ class GitRefManager {
       assertWritableRef(translatedRef);
     }
     tagRefsToWrite.forEach(assertWritableRef);
-    // Delete all current tags if the pruneTags argument is true.
+    // If the pruneTags argument is true, delete the tags that the remote doesn't
+    // have and update the ones it has.
     if (pruneTags) {
       const tags = await GitRefManager.listRefs({
         fs,
         gitdir,
         filepath: 'refs/tags',
       });
+      const localTags = tags
+        .map(tag => `refs/tags/${tag}`)
+        .filter(ref => isValidRef(ref, true));
       await GitRefManager.deleteRefs({
         fs,
         gitdir,
-        refs: tags.map(tag => `refs/tags/${tag}`),
+        refs: localTags.filter(ref => !serverRefs.has(ref)),
       });
+      for (const ref of localTags) {
+        if (refs.has(ref)) actualRefsToWrite.set(ref, refs.get(ref));
+      }
     }
     // Add all tags if the fetch tags argument is true.
     for (const serverRef of tagRefsToWrite) {
       // Git's behavior is to only fetch tags that do not conflict with tags already present.
-      if (!(await GitRefManager.exists({ fs, gitdir, ref: serverRef }))) {
+      if (
+        !actualRefsToWrite.has(serverRef) &&
+        !(await GitRefManager.exists({ fs, gitdir, ref: serverRef }))
+      ) {
         // Always use the object id of the tag itself, and not the peeled object id.
         const oid = refs.get(serverRef);
         actualRefsToWrite.set(serverRef, oid);
@@ -2567,8 +2581,9 @@ class GitRefManager {
     for (const [translatedRef, value] of symrefTranslations) {
       actualRefsToWrite.set(translatedRef, value);
     }
-    // If `prune` argument is true, clear out the existing local refspec roots
-    const pruned = [];
+    // If `prune` argument is true, clear out the existing local refspec roots,
+    // except for the refs that a refspec maps to one the remote still has.
+    const pruned = new Set();
     if (prune) {
       for (const filepath of refspec.localNamespaces()) {
         const refs = (
@@ -2579,13 +2594,20 @@ class GitRefManager {
           })
         ).map(file => `${filepath}/${file}`);
         for (const ref of refs) {
-          if (!actualRefsToWrite.has(ref)) {
-            pruned.push(ref);
+          if (
+            !actualRefsToWrite.has(ref) &&
+            !refspec.rules.some(rule =>
+              serverRefs.has(rule.reverseTranslate(ref))
+            ) &&
+            ref.startsWith('refs/') &&
+            isValidRef(ref, true)
+          ) {
+            pruned.add(ref);
           }
         }
       }
-      if (pruned.length > 0) {
-        await GitRefManager.deleteRefs({ fs, gitdir, refs: pruned });
+      if (pruned.size > 0) {
+        await GitRefManager.deleteRefs({ fs, gitdir, refs: [...pruned] });
       }
     }
     // Update files
@@ -2608,7 +2630,7 @@ class GitRefManager {
         writeRefFile(fs, gitdir, key, `${value.trim()}\n`)
       );
     }
-    return { pruned }
+    return { pruned: [...pruned] }
   }
 
   /**
@@ -12389,13 +12411,22 @@ async function _fetch({
     ref: remoteRef,
     map: remoteRefs,
   });
+  // `prune` and `pruneTags` need to know everything the remote has.
+  const serverRefs = new Map(remoteRefs);
+  // `pruneTags` updates the tags we already have, even without `tags`.
+  const localTags = new Set(
+    pruneTags && !singleBranch
+      ? await GitRefManager.listTags({ fs, gitdir })
+      : []
+  );
   // Filter out refs we want to ignore: only keep ref we're cloning, HEAD, branches, and tags (if we're keeping them)
   for (const remoteRef of remoteRefs.keys()) {
     if (
       remoteRef === fullref ||
       remoteRef === 'HEAD' ||
       remoteRef.startsWith('refs/heads/') ||
-      (tags && remoteRef.startsWith('refs/tags/'))
+      (remoteRef.startsWith('refs/tags/') &&
+        (tags || localTags.has(remoteRef.slice('refs/tags/'.length))))
     ) {
       continue
     }
@@ -12521,6 +12552,7 @@ async function _fetch({
       gitdir,
       remote,
       refs,
+      serverRefs,
       symrefs,
       tags,
       refspecs,
@@ -12535,6 +12567,7 @@ async function _fetch({
       gitdir,
       remote,
       refs: remoteRefs,
+      serverRefs,
       symrefs: remoteHTTP.symrefs,
       tags,
       refspecs,
@@ -12555,9 +12588,14 @@ async function _fetch({
       map: remoteRefs,
     });
     // Use the name of the first branch that's not called HEAD that has
-    // the same SHA as the branch called HEAD.
+    // the same SHA as the branch called HEAD. A tag that is only here for
+    // `pruneTags` doesn't count.
     for (const [key, value] of remoteRefs.entries()) {
-      if (key !== 'HEAD' && value === oid) {
+      if (
+        key !== 'HEAD' &&
+        value === oid &&
+        (tags || key === fullref || !key.startsWith('refs/tags/'))
+      ) {
         response.HEAD = key;
         break
       }
