@@ -3209,7 +3209,7 @@ export function setConfig({ fs: _fs, dir, gitdir, path, value, append, }: {
  * @param {'push' | 'pop' | 'apply' | 'drop' | 'list' | 'clear' | 'create'} [args.op = 'push'] - [optional] name of stash operation, default to 'push'
  * @param {string} [args.message = ''] - [optional] message to be used for the stash entry, only applicable when op === 'push' or 'create'
  * @param {number} [args.refIdx = 0] - [optional - Number] stash ref index of entry, only applicable when op === ['apply' | 'drop' | 'pop'], refIdx >= 0 and < num of stash pushed
- * @returns {Promise<string | void>}  Resolves successfully when stash operations are complete. Returns commit hash for 'create' operation.
+ * @returns {Promise<string[] | string | void>} Resolves successfully when stash operations are complete. Returns stash entries for 'list' and the commit hash when a stash commit is created.
  *
  * @example
  * // stash changes in the working directory and index
@@ -3256,7 +3256,7 @@ export function stash({ fs, dir, gitdir, op, message, refIdx, }: {
     op?: "pop" | "push" | "clear" | "drop" | "apply" | "list" | "create" | undefined;
     message?: string | undefined;
     refIdx?: number | undefined;
-}): Promise<string | void>;
+}): Promise<string[] | string | void>;
 /**
  * Tell whether a file has been changed
  *
